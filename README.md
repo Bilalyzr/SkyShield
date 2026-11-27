@@ -62,10 +62,11 @@ the checkout, so there is nothing to install besides the dependencies.
 .
 ├── ml_pipeline/          Offline lab and detection logic
 │   ├── config.py         Data contract, provenance, seeds, split policy, E1-E9 catalogue
-│   ├── ingestion/        Schema validation and CSV/JSON/Parquet loading          (planned)
-│   ├── splits/           Leakage-safe partitioning by aircraft, region and day   (planned)
-│   ├── features/         Sliding-window kinematic and message-timing features    (planned)
-│   ├── physics/          Deterministic kinematic feasibility rules               (planned)
+│   ├── geo.py            Spherical distance, bearing and destination-point helpers
+│   ├── ingestion.py      Loads CSV/JSON/Parquet, validates, deduplicates, writes Parquet
+│   ├── splits.py         Leakage-safe train/val/test partitioning with manifests
+│   ├── features.py       Per-message kinematics, sliding windows, train-only scalers
+│   ├── physics.py        Kinematic feasibility rules with cited limits
 │   ├── models/           Random Forest, XGBoost and sequence detectors            (planned)
 │   ├── gnss/             GNSS spoofing classifier and cross-source consistency   (planned)
 │   ├── attacks/          Ghost, drift, replay and ICAO24 spoofing simulator      (planned)
@@ -76,9 +77,10 @@ the checkout, so there is nothing to install besides the dependencies.
 ├── backend/              FastAPI application: api/, db/, schemas/, services/     (planned)
 ├── ui/                   NiceGUI console: layout, map view, alert drawer,
 │                         robustness lab                                           (planned)
-├── scripts/              `python -m scripts.<name>` entry points
+├── scripts/
+│   └── generate_sample_data.py   Deterministic ADS-B and GNSS sample data
 ├── tests/                pytest suite
-├── data/                 raw/, processed/splits/, experiments/, models/
+├── data/                 raw/, processed/, models/ (never committed)
 ├── requirements.txt      Pinned dependencies
 ├── pytest.ini
 ├── .env.example
@@ -120,9 +122,8 @@ recordings nor attacks.
 
 ## Data contract
 
-Ingestion enforces one schema for ADS-B state vectors, in SI units. The module
-that implements the contract arrives in build step 1; the contract itself is
-fixed in `ml_pipeline/config.py`.
+`ml_pipeline/ingestion.py` enforces one schema for ADS-B state vectors, in SI
+units. The contract itself is fixed in `ml_pipeline/config.py`.
 
 | Column          | Type          | Unit                  | Required |
 | --------------- | ------------- | --------------------- | -------- |
@@ -135,25 +136,36 @@ fixed in `ml_pipeline/config.py`.
 | `heading`       | float         | degrees true          | no       |
 | `vertical_rate` | float         | m/s                   | no       |
 
-- CSV, JSON and Parquet are accepted. Source headers are mapped onto canonical
-  names through `ADSB_COLUMN_ALIASES` in `ml_pipeline/config.py`, which covers
-  OpenSky's exports. Add the column names of any new dataset there.
-- Rows that fail structural validation are dropped and logged: malformed
-  `icao24`, missing or invalid timestamp, missing position, coordinates or
-  heading outside their defined range.
+- CSV, JSON and Parquet are accepted, including OpenSky's positional `states`
+  JSON document and its historical exports. Source headers are mapped onto
+  canonical names through `ADSB_COLUMN_ALIASES` in `ml_pipeline/config.py`. Add
+  the column names of any new dataset there.
+- Timestamps may be ISO strings, naive datetimes (taken as UTC), epoch seconds
+  or epoch milliseconds.
+- Rows that fail structural validation are dropped and logged with a count per
+  reason: malformed `icao24`, missing or invalid timestamp, missing position,
+  coordinates outside their defined range.
+- Optional columns the source lacks are added as NaN. Unparseable optional
+  values and headings outside `[0, 360]` become NaN and are counted.
 - Nothing is rejected for being physically implausible. Impossible motion must
   reach the physics rule engine, which is the component meant to flag it.
-- Missing optional fields are kept as NaN for the feature engine to handle.
-- SkyShield adds `data_source`, `region`, `flight_date` and, where the source
-  provides attack labels, `label`.
+- Rows that share an aircraft identity and timestamp are deduplicated. The
+  report counts how many of them contradicted the kept position.
+- SkyShield adds `data_source`, `region` and `flight_date`. A missing region
+  tag is derived from the position: a named region, else a 5-degree grid cell.
+
+The Mendeley *ADS-B Message Injection Attacks Dataset* is not yet wired in: its
+column names are only published inside the download. Its labels are documented
+as 0 legitimate, 1 path modification, 2 ghost aircraft and 3 velocity drift. Add
+its headers to the alias table and pass its attack rows as `attack_mask` once
+the archive has been unpacked.
 
 ## Anti-leakage protocol
 
-Rows are never shuffled between splits. Splitting always assigns whole aircraft
-(`icao24`), so consecutive timestamps of one flight cannot end up in both the
-training and the test set. Each strategy enforces a disjointness rule that the
-tests assert on every split manifest that is written. The policy is fixed in
-`ml_pipeline/config.py`; the splitter and its tests arrive in build step 1.
+Rows are never shuffled between splits. `ml_pipeline/splits.py` always assigns
+whole aircraft (`icao24`), so consecutive timestamps of one flight cannot end up
+in both the training and the test set. Each strategy enforces a disjointness
+rule that is asserted before any split file is written and again by the tests.
 
 | Strategy       | Disjoint across train, validation and test | Used for                    |
 | -------------- | ------------------------------------------ | --------------------------- |
@@ -161,14 +173,66 @@ tests assert on every split manifest that is written. The policy is fixed in
 | `cross_region` | `icao24` and `region`                      | E6, unseen regions          |
 | `cross_time`   | `icao24` and `flight_date`                 | E6, unseen dates            |
 
-Splits take 70% / 15% / 15% of flight groups and are deterministic for a given
-seed. They are stored as Parquet next to a manifest that records the strategy,
-the seed, the exclusive key sets and the library versions. GNSS experiments use
-leave-one-scenario-out cross-validation.
+Splits take 70% / 15% / 15% of rows and are deterministic for a given seed.
+They are stored as Parquet next to a manifest that records the strategy, the
+seed, the exclusive keys, the held-out groups, the source file hash and the
+library versions. GNSS experiments use leave-one-scenario-out cross-validation.
 
 The in-domain `flight` strategy exists because E6 measures the drop from
 in-domain flights to unseen regions and dates, so an in-domain reference is
 needed alongside the held-out splits.
+
+Real aircraft fly on many days and in many regions. In the two held-out
+strategies, rows of a training aircraft that fall inside a held-out region or
+day would leak either the aircraft or the held-out group into the other split.
+`ml_pipeline/splits.py` marks such rows as excluded instead of writing them to
+any split, and the manifest records how many there are.
+
+## Sample data, features and physics rules
+
+**Sample data.** `scripts/generate_sample_data.py` simulates airliners
+crossing the configured regions on several days, with realistic profiles
+(cruise, climb, descent and coordinated turns), sensor noise, broadcast
+quantisation, missing fields, duplicated messages and a few corrupt rows. It
+also writes one GNSS tracking-feature record per message, with an independent
+position estimate. Every row is tagged `simulated_clean`. The same seed always
+produces byte-identical files. The GNSS features are plausible stand-ins, not
+recordings from TEXBAT or OAKBAT.
+
+**Features.** `ml_pipeline/features.py` compares consecutive messages of an
+aircraft: inter-arrival time, Haversine displacement, position-implied ground
+speed and acceleration, turn rate, vertical rate change, and the agreement
+between the reported track angle and the course over the ground. Windows of 30
+messages, starting every 5 messages, turn these series into 56 tabular features
+and a sequence tensor for the deep detectors. Windows never span a coverage gap.
+Transitions too short to compare, turn rates of slow aircraft and
+altitude-derived vertical rates over short intervals are not evaluated.
+Normalization is a median imputer and standard scaler fitted on the training
+split only and saved with joblib.
+
+**Physics rules.** `ml_pipeline/physics.py` compares measured motion with
+limits that no aircraft of a class can exceed. It uses no learned weight. Each
+broken transition is reported with its rule, observed value, limit and excess.
+A continuous risk score in [0, 1] combines the rules.
+
+| Rule                    | Transport class | Light class  |
+| ----------------------- | --------------: | -----------: |
+| Unreachable ground speed | 400 m/s        | 200 m/s      |
+| Horizontal acceleration  | 22.47 m/s²     | 35.96 m/s²   |
+| Climb rate               | 40 m/s         | 20 m/s       |
+| Descent rate             | 50 m/s         | 30 m/s       |
+| Turn rate                | 25.7 °/s       | 68.7 °/s     |
+
+The acceleration and turn limits follow from the positive limit manoeuvring
+load factor, 2.5 for transport-category aeroplanes (14 CFR 25.337(b)) and 3.8
+for normal-category aeroplanes (14 CFR 23.337 before Amendment 23-64). The
+speed limit is the maximum operating Mach number of the fastest civil jets
+(14 CFR 25.1505) at the ISA tropopause plus a jet-stream tailwind (NOAA). The
+vertical limits are engineering envelopes, not quoted figures. The derivation of
+every limit is in the module's docstring. Normal operations stay far below all
+of them.
+
+On the clean sample data, across six seeds, no window breaks a rule.
 
 ## Evaluation plan
 
@@ -191,10 +255,10 @@ a standard deviation.
 
 | ID  | Feature area              | Lives in                                                        |
 | --- | ------------------------- | ---------------------------------------------------------------- |
-| F1  | Data Ingestion            | `ml_pipeline/ingestion`                                         |
-| F2  | Feature Pipeline          | `ml_pipeline/features`                                          |
-| F3  | ML & Deep Models          | `ml_pipeline/models`                                            |
-| F4  | Physics Layer             | `ml_pipeline/physics`                                           |
+| F1  | Data Ingestion            | `ml_pipeline/ingestion.py`                                     |
+| F2  | Feature Pipeline          | `ml_pipeline/features.py`                                      |
+| F3  | ML & Deep Models          | `ml_pipeline/models`                                           |
+| F4  | Physics Layer             | `ml_pipeline/physics.py`                                       |
 | F5  | GNSS & Cross-Source       | `ml_pipeline/gnss`                                              |
 | F6  | Attack Simulator          | `ml_pipeline/attacks`                                           |
 | F7  | Adversarial Lab           | `ml_pipeline/adversarial`                                       |
@@ -228,8 +292,38 @@ python -m pytest
 ```
 
 `pytest.ini` puts the repository root on the import path, so the suite runs
-without installing the packages. Scripts are run as `python -m scripts.<name>`
-from the repository root for the same reason.
+without installing the packages. Scripts and pipeline stages are run as
+`python -m <module>` from the repository root for the same reason.
+
+### Generate the sample data and build the dataset
+
+These four commands need no external dataset. They take about a minute, most of
+it interpreter start-up.
+
+```bash
+python -m scripts.generate_sample_data
+python -m ml_pipeline.ingestion --input data/raw/sample/adsb_tracks.parquet --output data/processed/adsb_clean.parquet
+python -m ml_pipeline.splits --input data/processed/adsb_clean.parquet --output data/processed/splits
+python -m ml_pipeline.features --splits data/processed/splits/flight --output data/processed/features/flight
+```
+
+| Output                                             | Contents                                                        |
+| -------------------------------------------------- | --------------------------------------------------------------- |
+| `data/raw/sample/adsb_tracks.parquet`              | About 159,000 rows: 150 flights, 5 regions, 6 days             |
+| `data/raw/sample/gnss_features.parquet`            | One tracking record per message                                 |
+| `data/raw/sample/generator_manifest.json`          | Seed, settings, counts and file hashes                          |
+| `data/processed/adsb_clean.parquet`                | Canonical schema, deduplicated, every row tagged                |
+| `data/processed/splits/<strategy>/`                | `train`, `val`, `test` Parquet and a `manifest.json`            |
+| `data/processed/features/flight/`                  | Window tables and sequence tensors                              |
+| `data/models/feature_scaler_flight.joblib`         | Fitted on the training split only                               |
+
+Each command accepts `--help`. The generator's `--flights-per-cell`, `--days`
+and `--regions` options scale the sample up or down.
+
+To use real data instead, point `ml_pipeline.ingestion` at the CSV, JSON or
+Parquet files. Rows of a source without a `data_source` column are tagged
+`real_recorded`; pass `--default-data-source simulated_attack` for a file that
+holds only injected attack records.
 
 Python 3.11 is the oldest supported version. The newest releases of NumPy,
 SciPy, XGBoost and SHAP require 3.12 or later, so those four are pinned to
@@ -257,16 +351,15 @@ catalogue.
 
 ## Build roadmap
 
-The system is built in the order below. Each step ends with its tests passing.
+The system is built in the order below. Each phase ends with its tests passing.
 
-| Step | Scope                                                              | Exit deliverable                        |
-| ---- | ------------------------------------------------------------------ | --------------------------------------- |
-| 0    | Repository scaffold, pinned dependencies, configuration, guardrails | This README and `ml_pipeline/config.py` |
-| 1    | Sample data generator, ingestion, Parquet persistence, splits      | Generated dataset and passing leakage tests |
-| 2    | Sliding-window features, physics rule engine                       | Feature windows and flagged rules        |
-| 3    | Attack simulator, detector training, E1 and E2                     | Baseline benchmark                      |
-| 4    | Adversarial and poisoning lab, hardening, E3 to E5 and E7          | Robustness results                      |
-| 5    | GNSS module and cross-source consistency                           | F5                                     |
-| 6    | Fusion, SHAP, E6 and E8 to E9, artifact export                     | Calibrated scores and E1-E9 exports     |
-| 7    | FastAPI backend, replay manager, SQLite, inference service         | Working API contract                    |
-| 8    | NiceGUI console, Docker packaging, end-to-end demo                 | Console and container stack             |
+| Phase | Scope                                                              | Exit deliverable                        | Status  |
+| ----- | ------------------------------------------------------------------ | --------------------------------------- | ------- |
+| 0     | Repository scaffold, pinned dependencies, configuration, guardrails | This README and `ml_pipeline/config.py` | Done    |
+| 1     | Sample generator, ingestion, splits, features, physics rules       | Dataset, leakage tests, window features  | Done    |
+| 2     | Attack simulator, detector training, E1 and E2                     | Baseline benchmark                      | Planned |
+| 3     | Adversarial and poisoning lab, hardening, E3 to E5 and E7          | Robustness results                      | Planned |
+| 4     | GNSS module and cross-source consistency                           | F5                                     | Planned |
+| 5     | Fusion, SHAP, E6 and E8 to E9, artifact export                     | Calibrated scores and E1-E9 exports     | Planned |
+| 6     | FastAPI backend, replay manager, SQLite, inference service         | Working API contract                    | Planned |
+| 7     | NiceGUI console, Docker packaging, end-to-end demo                 | Console and container stack             | Planned |
