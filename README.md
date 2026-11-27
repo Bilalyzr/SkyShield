@@ -67,9 +67,11 @@ the checkout, so there is nothing to install besides the dependencies.
 │   ├── splits.py         Leakage-safe train/val/test partitioning with manifests
 │   ├── features.py       Per-message kinematics, sliding windows, train-only scalers
 │   ├── physics.py        Kinematic feasibility rules with cited limits
-│   ├── models/           Random Forest, XGBoost and sequence detectors            (planned)
-│   ├── gnss/             GNSS spoofing classifier and cross-source consistency   (planned)
-│   ├── attacks/          Ghost, drift, replay and ICAO24 spoofing simulator      (planned)
+│   ├── attack_simulator.py  Four-family software attack simulator (F6)
+│   ├── gnss_module.py    GNSS spoofing classifier (LOSO) and ADS-B/GNSS consistency (F5)
+│   ├── models/
+│   │   ├── baselines.py      Random Forest and XGBoost, binary and multi-class (F3)
+│   │   └── sequence_model.py LSTM autoencoder and sequence classifier (F3)
 │   ├── adversarial/      FGSM, PGD and temporal attacks, poisoning, hardening    (planned)
 │   ├── fusion/           Calibrated risk-score fusion                             (planned)
 │   ├── explainability/   SHAP attributions                                        (planned)
@@ -153,6 +155,10 @@ units. The contract itself is fixed in `ml_pipeline/config.py`.
   report counts how many of them contradicted the kept position.
 - SkyShield adds `data_source`, `region` and `flight_date`. A missing region
   tag is derived from the position: a named region, else a 5-degree grid cell.
+- Attack rows carry, in addition, `attack_type` (one of `ghost`, `drift`,
+  `replay`, `icao_spoofing`) and an integer `label` (0 clean, then the attack
+  families in `config.TrackLabel` order). Benign rows have `label=0` and an
+  empty `attack_type`.
 
 The Mendeley *ADS-B Message Injection Attacks Dataset* is not yet wired in: its
 column names are only published inside the download. Its labels are documented
@@ -234,6 +240,52 @@ of them.
 
 On the clean sample data, across six seeds, no window breaks a rule.
 
+## Attack simulation, detectors and the GNSS module
+
+**Attack simulator.** `ml_pipeline/attack_simulator.py` injects the four
+attack families into clean (ingested) tracks, deterministically for a seed.
+Ghost aircraft fly a physically consistent parallel track under a fresh
+identity. Drift rewrites a suffix of the victim's own positions so the track
+walks away gradually while its reported motion stays plausible. Replay
+re-emits an earlier segment of the victim's track as a later continuation, so
+motion becomes discontinuous. ICAO spoofing continues the victim's path under
+a donor's identity, anchored after the donor's real last message. Attack
+segments are anchored so they never collide with real rows on
+`(icao24, timestamp)` — deduplication must never swallow an injected message.
+Every attack row is tagged `simulated_attack` with its `attack_type` and
+label, and every attack is described with its parameters in the returned
+manifest. Because ghosts are physically consistent, they break no physics
+rule: exactly the case the ML detectors exist for.
+
+**Detectors.** `ml_pipeline/models/baselines.py` trains Random Forest and
+XGBoost classifiers for binary anomaly detection and five-class attack-family
+classification; metric keys follow the E1/E2 definitions in
+`config.EXPERIMENTS`. `ml_pipeline/models/sequence_model.py` implements the
+LSTM autoencoder (trained on clean windows only; a window's anomaly score is
+its reconstruction error, thresholded to a stated false-alarm budget) and a
+sequence classifier with class weighting. Checkpoints carry their
+architecture and load with `weights_only=True`.
+
+**GNSS module.** `ml_pipeline/gnss_module.py` simulates spoofing scenarios on
+clean tracking records (position pull, elevated carrier power, shrinking-then-
+rising pseudorange residuals, clock drift — stand-ins for TEXBAT/OAKBAT until
+those batteries are wired in) and trains a spoofing classifier with
+leave-one-scenario-out cross-validation. Features are centred on each
+scenario's own median, because standing receiver offsets (clock bias, AGC)
+mean nothing across scenarios and would otherwise decide unseen folds; the
+false-alarm threshold is calibrated on clean scenarios held out of training.
+`cross_source_consistency` compares ADS-B and GNSS positions message by
+message and flags diverging pairs.
+
+Initial smoke numbers (`pytest tests/test_phase2.py -s` prints them) on the
+small sample, attacked with two attacks per family: binary detection at zero
+false alarms with 0.60 recall (Random Forest, ROC-AUC 0.98); the autoencoder
+scores attacked windows ~8.5x higher than clean ones; the GNSS classifier
+reaches 0.998 ROC-AUC out-of-scenario at a 5.6% false-alarm rate, 0.8%
+in serving. Ghost windows are the hardest class, as expected from their
+physical consistency. These are smoke benchmarks on synthetic data, not E1
+results: real numbers come from the experiment runner on the real datasets.
+
 ## Evaluation plan
 
 Every quantitative experiment runs across several seeds and reports a mean and
@@ -257,11 +309,11 @@ a standard deviation.
 | --- | ------------------------- | ---------------------------------------------------------------- |
 | F1  | Data Ingestion            | `ml_pipeline/ingestion.py`                                     |
 | F2  | Feature Pipeline          | `ml_pipeline/features.py`                                      |
-| F3  | ML & Deep Models          | `ml_pipeline/models`                                           |
+| F3  | ML & Deep Models          | `ml_pipeline/models/baselines.py`, `models/sequence_model.py`  |
 | F4  | Physics Layer             | `ml_pipeline/physics.py`                                       |
-| F5  | GNSS & Cross-Source       | `ml_pipeline/gnss`                                              |
-| F6  | Attack Simulator          | `ml_pipeline/attacks`                                           |
-| F7  | Adversarial Lab           | `ml_pipeline/adversarial`                                       |
+| F5  | GNSS & Cross-Source       | `ml_pipeline/gnss_module.py`                                   |
+| F6  | Attack Simulator          | `ml_pipeline/attack_simulator.py`                              |
+| F7  | Adversarial Lab           | `ml_pipeline/adversarial`                                      |
 | F8  | Fusion & Calibration      | `ml_pipeline/fusion`                                            |
 | F9  | Explainability & UI       | `ml_pipeline/explainability`, `ui/`                             |
 | F10 | Reproducible Export       | `ml_pipeline/evaluation`, `scripts/`                            |
@@ -357,9 +409,8 @@ The system is built in the order below. Each phase ends with its tests passing.
 | ----- | ------------------------------------------------------------------ | --------------------------------------- | ------- |
 | 0     | Repository scaffold, pinned dependencies, configuration, guardrails | This README and `ml_pipeline/config.py` | Done    |
 | 1     | Sample generator, ingestion, splits, features, physics rules       | Dataset, leakage tests, window features  | Done    |
-| 2     | Attack simulator, detector training, E1 and E2                     | Baseline benchmark                      | Planned |
+| 2     | Attack simulator, RF/XGBoost and LSTM detectors, GNSS module       | Initial E1/E2 smoke benchmarks           | Done    |
 | 3     | Adversarial and poisoning lab, hardening, E3 to E5 and E7          | Robustness results                      | Planned |
-| 4     | GNSS module and cross-source consistency                           | F5                                     | Planned |
-| 5     | Fusion, SHAP, E6 and E8 to E9, artifact export                     | Calibrated scores and E1-E9 exports     | Planned |
-| 6     | FastAPI backend, replay manager, SQLite, inference service         | Working API contract                    | Planned |
-| 7     | NiceGUI console, Docker packaging, end-to-end demo                 | Console and container stack             | Planned |
+| 4     | Fusion, SHAP, E6 and E8 to E9, artifact export                     | Calibrated scores and E1-E9 exports     | Planned |
+| 5     | FastAPI backend, replay manager, SQLite, inference service         | Working API contract                    | Planned |
+| 6     | NiceGUI console, Docker packaging, end-to-end demo                 | Console and container stack             | Planned |

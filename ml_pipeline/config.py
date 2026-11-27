@@ -224,6 +224,8 @@ ADSB_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
 DATA_SOURCE_COLUMN = "data_source"
 REGION_COLUMN = "region"
 LABEL_COLUMN = "label"
+#: Attack family of an attacked row, one of `AttackType`; empty for benign rows.
+ATTACK_TYPE_COLUMN = "attack_type"
 #: UTC calendar date derived from ``timestamp``; partitions flights in time.
 FLIGHT_DATE_COLUMN = "flight_date"
 
