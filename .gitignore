@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local configuration
+.env
+
+# Reference documents kept in the project folder are not part of the codebase
+/*.pdf
+
+# Editor and operating-system clutter
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Data and models. Large, regenerable or licence-restricted: the contents are
+# never committed, and the folder layout is kept alive by .gitkeep files.
+data/**
+!data/**/
+!data/**/.gitkeep
+
+# Trained model weights and SQLite databases, wherever an experiment writes them
+*.pt
+*.pth
+*.joblib
+*.db
+*.db-journal

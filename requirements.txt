@@ -1,0 +1,41 @@
+# SkyShield - pinned Python dependencies.
+#
+# Install:  python -m pip install -r requirements.txt
+#
+# The full dependency closure was resolved with pip for CPython 3.11, 3.12 and
+# 3.13 on Windows x86-64, and for CPython 3.12 on Linux x86-64. It is identical
+# on every target except two transitive dependencies (networkx, contourpy)
+# whose newest releases require Python 3.12.
+#
+# --extra-index-url  selects the CPU-only PyTorch build on Linux. PyPI's default
+#                    Linux wheel bundles several GB of CUDA libraries.
+# --only-binary      fails fast on an unsupported interpreter instead of starting
+#                    a long source build.
+--extra-index-url https://download.pytorch.org/whl/cpu
+--only-binary=:all:
+
+# ---- Backend and UI ------------------------------------------------------------
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+pydantic==2.14.4
+pydantic-settings==2.16.3
+sqlalchemy==2.1.9
+nicegui==4.1.0            # ui.run_with, ui.leaflet, ui.plotly, ui.echart
+plotly==7.2.0
+
+# ---- ML, signal processing and adversarial lab ---------------------------------
+torch==2.15.0
+numpy==2.4.6              # last release that supports Python 3.11
+scikit-learn==1.9.1
+xgboost==3.2.0            # last release that supports Python 3.11
+pandas==3.1.1
+scipy==1.17.1             # last release that supports Python 3.11
+pyarrow==26.0.1
+shap==0.51.0              # last release that supports Python 3.11
+matplotlib==3.11.2        # required alongside SHAP: without it SHAP installs a
+                          # sentinel object that makes NiceGUI's startup scan raise
+
+# ---- Testing and measurement ---------------------------------------------------
+pytest==9.2.0
+httpx2==2.16.2            # HTTP client behind the API TestClient
+psutil==7.2.2             # RAM and CPU utilisation for experiment E8

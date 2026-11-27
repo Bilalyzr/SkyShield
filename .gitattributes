@@ -1,0 +1,3 @@
+# Keep line endings identical on Windows and Linux so that Docker builds and
+# shell scripts always see LF. Binary files are detected and left untouched.
+* text=auto eol=lf
