@@ -90,6 +90,8 @@ class DataLayout:
     splits: Path
     experiments: Path
     models: Path
+    artifacts: Path
+    """Exported experiment results: ``experiment_metrics.json`` and plots."""
 
     @classmethod
     def under(cls, root: Path | str) -> DataLayout:
@@ -103,11 +105,12 @@ class DataLayout:
             splits=processed / "splits",
             experiments=root / "experiments",
             models=root / "models",
+            artifacts=root / "artifacts",
         )
 
     def directories(self) -> tuple[Path, ...]:
         """The directories the pipelines write to, in creation order."""
-        return (self.raw, self.processed, self.splits, self.experiments, self.models)
+        return (self.raw, self.processed, self.splits, self.experiments, self.models, self.artifacts)
 
     def create(self) -> None:
         """Create every data directory, including its parents."""

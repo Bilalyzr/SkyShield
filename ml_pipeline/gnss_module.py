@@ -321,17 +321,16 @@ class LosoResult:
 
 
 def _calibration_threshold(scores: np.ndarray, target_far: float) -> float:
-    """Lowest score whose share of ``scores`` above it stays within ``target_far``.
+    """Score threshold keeping the false-alarm rate on clean data within ``target_far``.
 
-    Tree probabilities are degenerate (mostly exact zeros), so a percentile of
-    that distribution lands at zero and flags everything. Taking the k-th
-    largest score instead guarantees at most ``k`` clean records cross it.
+    Tree probabilities tie in groups, so the threshold sits just above the
+    k-th largest score: at most ``k`` clean records can reach it.
     """
     ordered = np.sort(np.asarray(scores, dtype="float64"))
     if len(ordered) == 0:
         raise ValueError("no clean scores to calibrate against")
     allowed = max(1, int(np.floor(target_far * len(ordered))))
-    return float(ordered[-allowed])
+    return float(np.nextafter(ordered[-allowed], np.inf))
 
 
 def _fold_metrics(y_true: np.ndarray, scores: np.ndarray, threshold: float) -> dict:

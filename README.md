@@ -69,18 +69,19 @@ the checkout, so there is nothing to install besides the dependencies.
 │   ├── physics.py        Kinematic feasibility rules with cited limits
 │   ├── attack_simulator.py  Four-family software attack simulator (F6)
 │   ├── gnss_module.py    GNSS spoofing classifier (LOSO) and ADS-B/GNSS consistency (F5)
+│   ├── adversarial_lab.py   FGSM/PGD/temporal evasion, poisoning, hardening (F7)
+│   ├── fusion.py         Calibrated meta-fusion into a 0-100 risk score (F8)
+│   ├── explainability.py SHAP and gradient attributions for alerts (F9)
 │   ├── models/
 │   │   ├── baselines.py      Random Forest and XGBoost, binary and multi-class (F3)
 │   │   └── sequence_model.py LSTM autoencoder and sequence classifier (F3)
-│   ├── adversarial/      FGSM, PGD and temporal attacks, poisoning, hardening    (planned)
-│   ├── fusion/           Calibrated risk-score fusion                             (planned)
-│   ├── explainability/   SHAP attributions                                        (planned)
-│   └── evaluation/       E1-E9 runner and artifact export                         (planned)
+│   └── evaluation/       Reserved for the extended evaluation exports            (planned)
 ├── backend/              FastAPI application: api/, db/, schemas/, services/     (planned)
 ├── ui/                   NiceGUI console: layout, map view, alert drawer,
 │                         robustness lab                                           (planned)
 ├── scripts/
-│   └── generate_sample_data.py   Deterministic ADS-B and GNSS sample data
+│   ├── generate_sample_data.py   Deterministic ADS-B and GNSS sample data
+│   └── run_experiments.py        Multi-seed E1-E9 harness with artifact export
 ├── tests/                pytest suite
 ├── data/                 raw/, processed/, models/ (never committed)
 ├── requirements.txt      Pinned dependencies
@@ -240,6 +241,47 @@ of them.
 
 On the clean sample data, across six seeds, no window breaks a rule.
 
+## Robustness lab, fusion and explainability
+
+**Adversarial lab** (`ml_pipeline/adversarial_lab.py`). FGSM and PGD evade the
+LSTM sequence detector by descending the cross-entropy toward the clean class,
+inside an L-inf budget and inside per-channel bounds derived from clean
+training quantiles; temporal attacks (message shift, time warp) perturb the
+time axis instead. Poisoning flips a configurable share of attacked training
+labels to clean (capped by availability, actual rate reported). Hardening:
+adversarial training regenerates PGD samples of the attacked windows against
+the current model every epoch, and outlier-filtered sanitization removes
+"clean"-labelled training rows that break a physics rule or exceed the clean
+feature envelope in at least four features — ghosts are physically consistent
+and deliberately survive it.
+
+**Fusion** (`ml_pipeline/fusion.py`). A logistic regression over the three
+evidence streams (ML anomaly score, physics risk, cross-source residual
+score), post-hoc calibrated (Platt or isotonic) on held-out windows, with the
+alert threshold placed tie-safely at the empirical false-alarm budget. The
+operator outputs are the risk score (0-100) and the confidence (probability
+margin in [0, 1]).
+
+**Explainability** (`ml_pipeline/explainability.py`). SHAP TreeExplainer
+attributions for the tabular detectors, input-gradient saliency per channel
+for the LSTM, and permutation importance for the fusion components, all
+rendered into operator language. `attack_mechanic_agreement` (E9) checks that
+the top drivers of an attacked window are the features its attack family
+actually disturbs.
+
+**Experiment harness** (`scripts/run_experiments.py`).
+
+```bash
+python -m scripts.run_experiments --flights-per-cell 2 --days 3 --attacks-per-family 3
+```
+
+Runs E1-E9 over `config.EXPERIMENT_SEEDS` (five seeds), aggregates every
+metric into mean / standard deviation / per-seed values, and writes
+`data/artifacts/experiment_metrics.json` plus seven publication-ready PNG
+plots. Every detector is thresholded identically at the false-alarm budget on
+clean validation windows, and all reported metrics come from the untouched
+test split. `--seeds`, `--output` and `--no-plots` control the run.
+
 ## Attack simulation, detectors and the GNSS module
 
 **Attack simulator.** `ml_pipeline/attack_simulator.py` injects the four
@@ -313,10 +355,10 @@ a standard deviation.
 | F4  | Physics Layer             | `ml_pipeline/physics.py`                                       |
 | F5  | GNSS & Cross-Source       | `ml_pipeline/gnss_module.py`                                   |
 | F6  | Attack Simulator          | `ml_pipeline/attack_simulator.py`                              |
-| F7  | Adversarial Lab           | `ml_pipeline/adversarial`                                      |
-| F8  | Fusion & Calibration      | `ml_pipeline/fusion`                                            |
-| F9  | Explainability & UI       | `ml_pipeline/explainability`, `ui/`                             |
-| F10 | Reproducible Export       | `ml_pipeline/evaluation`, `scripts/`                            |
+| F7  | Adversarial Lab           | `ml_pipeline/adversarial_lab.py`                                 |
+| F8  | Fusion & Calibration      | `ml_pipeline/fusion.py`                                          |
+| F9  | Explainability & UI       | `ml_pipeline/explainability.py`, `ui/`                           |
+| F10 | Reproducible Export       | `scripts/run_experiments.py`, `ml_pipeline/evaluation`           |
 
 ## API contract
 
@@ -410,7 +452,6 @@ The system is built in the order below. Each phase ends with its tests passing.
 | 0     | Repository scaffold, pinned dependencies, configuration, guardrails | This README and `ml_pipeline/config.py` | Done    |
 | 1     | Sample generator, ingestion, splits, features, physics rules       | Dataset, leakage tests, window features  | Done    |
 | 2     | Attack simulator, RF/XGBoost and LSTM detectors, GNSS module       | Initial E1/E2 smoke benchmarks           | Done    |
-| 3     | Adversarial and poisoning lab, hardening, E3 to E5 and E7          | Robustness results                      | Planned |
-| 4     | Fusion, SHAP, E6 and E8 to E9, artifact export                     | Calibrated scores and E1-E9 exports     | Planned |
-| 5     | FastAPI backend, replay manager, SQLite, inference service         | Working API contract                    | Planned |
-| 6     | NiceGUI console, Docker packaging, end-to-end demo                 | Console and container stack             | Planned |
+| 3     | Adversarial lab, fusion, explainability, E1-E9 harness             | Robustness results and artifact export   | Done    |
+| 4     | FastAPI backend, replay manager, SQLite, inference service         | Working API contract                    | Planned |
+| 5     | NiceGUI console, Docker packaging, end-to-end demo                 | Console and container stack             | Planned |
