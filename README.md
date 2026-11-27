@@ -76,7 +76,12 @@ the checkout, so there is nothing to install besides the dependencies.
 │   │   ├── baselines.py      Random Forest and XGBoost, binary and multi-class (F3)
 │   │   └── sequence_model.py LSTM autoencoder and sequence classifier (F3)
 │   └── evaluation/       Reserved for the extended evaluation exports            (planned)
-├── backend/              FastAPI application: api/, db/, schemas/, services/     (planned)
+├── backend/              FastAPI application, persistence and replay engine
+│   ├── main.py           REST + WebSocket API, app factory, `python -m backend.main`
+│   ├── database.py       SQLite engine and session management
+│   ├── models.py         ReplaySession, Alert and TrackPoint schema
+│   ├── inference_service.py  Load-once detectors; bootstraps itself on first run
+│   └── replay_manager.py Async replay with live attack injection
 ├── ui/                   NiceGUI console: layout, map view, alert drawer,
 │                         robustness lab                                           (planned)
 ├── scripts/
@@ -365,12 +370,34 @@ a standard deviation.
 | Method | Endpoint                        | Purpose                                                        |
 | ------ | ------------------------------- | ---------------------------------------------------------------- |
 | WS     | `/ws/stream/{session_id}`       | Stream state vectors, physics flags and fused risk scores       |
-| POST   | `/api/v1/replay/start`          | Start a recorded replay session with optional attack injection  |
+| POST   | `/api/v1/replay/start`          | Start a replay session, optionally with pre-armed attacks       |
+| POST   | `/api/v1/replay/stop`           | Stop a running session                                          |
 | GET    | `/api/v1/tracks/{icao24}`       | Telemetry, kinematic derivatives and risk timeline for a track  |
 | GET    | `/api/v1/alerts`                | Paginated alerts, filterable by severity, attack class and provenance |
 | GET    | `/api/v1/alerts/{id}/explain`   | Top SHAP attributions, triggered rules, cross-source residuals   |
 | POST   | `/api/v1/simulate/attack`       | Inject a software attack into a chosen track during a demo       |
 | GET    | `/api/v1/experiments/metrics`   | Versioned E1-E9 benchmark results for the Robustness Lab view    |
+| GET    | `/api/v1/health`                | Banner, loaded models and a latency self-check                   |
+
+Every response carries the `X-Skyshield-Status: non_operational_simulation_only`
+header; bodies that report state embed the full banner. Alerts inherit the
+strongest provenance tag inside their window, so a drift that jumps back to the
+true track is still attributed to the attack that caused it.
+
+### Serving the backend
+
+```bash
+python -m backend.main        # first run bootstraps the serving models (~20 s), then serves
+```
+
+The inference service loads the XGBoost detector, the hardened LSTM, the
+physics engine, the fusion calibrator and a SHAP explainer once at startup;
+a full single-track update (features, physics, ML, fusion) measures tens of
+milliseconds, far inside the one-second budget. Live software attacks can be
+armed at `replay/start` or injected on demand: `ghost`, `drift`, `replay`,
+`icao_spoofing` and `pgd` (which perturbs the *reported* velocity, track and
+vertical rate in the PGD direction while the position stays true — the
+evasion attempt itself creates the mismatch a defender can see).
 
 ## Getting started
 
@@ -453,5 +480,5 @@ The system is built in the order below. Each phase ends with its tests passing.
 | 1     | Sample generator, ingestion, splits, features, physics rules       | Dataset, leakage tests, window features  | Done    |
 | 2     | Attack simulator, RF/XGBoost and LSTM detectors, GNSS module       | Initial E1/E2 smoke benchmarks           | Done    |
 | 3     | Adversarial lab, fusion, explainability, E1-E9 harness             | Robustness results and artifact export   | Done    |
-| 4     | FastAPI backend, replay manager, SQLite, inference service         | Working API contract                    | Planned |
+| 4     | FastAPI backend, SQLite persistence, async replay engine           | Working API contract and live replay     | Done    |
 | 5     | NiceGUI console, Docker packaging, end-to-end demo                 | Console and container stack             | Planned |
