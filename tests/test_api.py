@@ -15,10 +15,11 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, text
 
+from backend import database, models
 from backend.database import reset as reset_database
-from backend.inference_service import InferenceService
-from backend.main import create_app
+from backend.main import create_app, replay_manager_handle
 from backend.replay_manager import ReplayManager, default_tracks
 from ml_pipeline import config
 
@@ -26,12 +27,6 @@ SPEED = 0.0  # unpaced: the replay loop never sleeps
 UPDATE_EVERY = 10
 MAX_TRACKS = 3
 MAX_MESSAGES = 120
-
-
-@pytest.fixture(scope="module")
-def service(tmp_path_factory) -> InferenceService:
-    models_dir = tmp_path_factory.mktemp("serving")
-    return InferenceService.bootstrap(models_dir, seed=config.DEFAULT_SEED, clf_epochs=4)
 
 
 @pytest.fixture(scope="module")
@@ -272,6 +267,126 @@ def test_tracks_endpoint_returns_risk_timeline(client):
 
 
 # ---------------------------------------------------------------------------
+# Console support (Phase 5)
+# ---------------------------------------------------------------------------
+
+
+def session_info(client: TestClient, session_id: str) -> dict | None:
+    return next((item for item in client.get("/api/v1/replay/sessions").json()["items"]
+                 if item["session_id"] == session_id), None)
+
+
+def wait_until_finished(client: TestClient, session_id: str, timeout: float = 120.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        info = session_info(client, session_id)
+        if info is None or info["status"] not in {"running", "paused"}:
+            return info
+        time.sleep(0.3)
+    raise AssertionError(f"session {session_id} never finished")
+
+
+def test_console_routes_reject_unknown_sessions(client):
+    for route in ("replay/aircraft", "replay/attackable"):
+        response = client.get(f"/api/v1/{route}", params={"session_id": "no-such-session"})
+        assert response.status_code == 404, response.text
+        assert "unknown session" in response.json()["detail"]
+
+
+def test_tracks_collection_serves_trails_and_latest_verdicts(client):
+    session_id = start_replay(client)["session_id"]
+    assert wait_until_finished(client, session_id)["status"] == "completed"
+
+    tracks = client.get("/api/v1/tracks", params={"session_id": session_id}).json()["tracks"]
+    assert 1 <= len(tracks) <= MAX_TRACKS
+    for identity, track in tracks.items():
+        assert set(track) == {"latest", "trail"}
+        assert track["latest"]["icao24"] == identity
+        assert {"timestamp", "latitude", "longitude", "risk_score", "confidence", "severity", "data_source",
+                "attack_type", "heading", "velocity", "ml_score", "physics_risk", "cross_source"} <= set(track["latest"])
+        assert len(track["trail"]) >= MAX_MESSAGES // UPDATE_EVERY - 1
+        for latitude, longitude, risk in track["trail"]:
+            assert -90 <= latitude <= 90 and -180 <= longitude <= 180 and 0 <= risk <= 100
+
+    listing = client.get("/api/v1/replay/aircraft", params={"session_id": session_id}).json()["items"]
+    assert {item["icao24"] for item in listing} == set(tracks)
+    for item in listing:
+        assert item["messages"] == MAX_MESSAGES
+        assert item["updates"] == len(tracks[item["icao24"]]["trail"])
+
+    identity = sorted(tracks)[0]
+    picked = client.get("/api/v1/tracks", params={"session_id": session_id,
+                                                   "icao24": f" {identity.upper()} ,ffffff "}).json()["tracks"]
+    assert list(picked) == [identity]  # case and whitespace are tolerated, unknown identities ignored
+
+
+def test_live_aircraft_are_readable_before_the_batch_flush(client):
+    """A track just seen on the map must answer the inspector at once, not after the 200-point batch."""
+    info = start_replay(client, speed=30.0, update_every=5, max_tracks=1, max_messages_per_track=400)
+    session_id = info["session_id"]
+    first: dict[str, str] = {}
+    seen = threading.Event()
+
+    def listener(event: dict) -> None:
+        if event["type"] == "track_update" and not first:
+            first.update(icao24=event["icao24"])
+            seen.set()
+
+    manager = replay_manager_handle(client.app)
+    manager.add_listener(session_id, listener)
+    assert seen.wait(timeout=60.0), "no live update arrived"
+    manager.remove_listener(session_id, listener)
+    try:
+        live = session_info(client, session_id)
+        assert live["status"] == "running" and live["updates_sent"] >= 1  # live counters, not the end-of-session ones
+
+        response = client.get(f"/api/v1/inspector/{first['icao24']}", params={"session_id": session_id})
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["banner"] == config.SAFETY_BANNER and payload["session_id"] == session_id
+        assert set(payload["fusion"]) == {"ml_anomaly", "physics", "cross_source"}
+        assert all(0.0 <= value <= 1.0 for value in payload["fusion"].values())
+        assert payload["timeline"][-1]["icao24"] == first["icao24"]
+        assert {"risk_score", "confidence", "severity", "attack_type", "data_source", "provenance_seen",
+                "physics_violations", "shap_drivers", "alert", "alert_timestamp"} <= set(payload)
+        assert client.get(f"/api/v1/tracks/{first['icao24']}", params={"session_id": session_id}).status_code == 200
+        assert client.get("/api/v1/tracks", params={"session_id": session_id}).json()["tracks"]
+    finally:
+        client.post("/api/v1/replay/stop", json={"session_id": session_id})
+    assert client.get("/api/v1/inspector/ffffff", params={"session_id": session_id}).status_code == 404
+    assert client.get("/api/v1/inspector/ffffff").status_code == 404
+
+
+def test_inspector_explanation_belongs_to_its_session(client):
+    """An alert from an earlier replay must not explain the same aircraft in a later, clean one."""
+    alerted = client.get("/api/v1/alerts", params={"data_source": "simulated_attack", "limit": 1000}).json()["items"]
+    assert alerted, "expected the alerts raised by test_live_attack_injection_and_alerts"
+    identity = alerted[0]["icao24"]
+
+    # without a session the inspector explains the aircraft's strongest alert, whichever replay raised it
+    anywhere = client.get(f"/api/v1/inspector/{identity}").json()
+    strongest = max(alert["risk_score"] for alert in alerted if alert["icao24"] == identity)
+    assert anywhere["alert"]["icao24"] == identity and anywhere["alert"]["risk_score"] == strongest
+    assert anywhere["session_id"] == anywhere["alert"]["session_id"]
+    assert anywhere["alert_timestamp"] == anywhere["alert"]["timestamp"] and anywhere["shap_drivers"]
+
+    # the default tracks are deterministic: the same aircraft replay again, this time clean
+    fresh = start_replay(client)
+    assert wait_until_finished(client, fresh["session_id"])["status"] == "completed"
+    clean = client.get(f"/api/v1/inspector/{identity}", params={"session_id": fresh["session_id"]})
+    assert clean.status_code == 200, clean.text
+    payload = clean.json()
+    assert payload["session_id"] == fresh["session_id"]
+    # whatever the fresh replay raised is its own (a clean run usually raises nothing at all)
+    assert payload["alert"] is None or payload["alert"]["session_id"] == fresh["session_id"]
+    assert payload["alert"] is not None or (payload["alert_timestamp"] is None and payload["shap_drivers"] == [])
+    # an explicit alert id is honoured only when it belongs to this aircraft in this session
+    foreign = client.get(f"/api/v1/inspector/{identity}",
+                         params={"session_id": fresh["session_id"], "alert_id": anywhere["alert"]["id"]}).json()
+    assert foreign["alert"] is None or foreign["alert"]["session_id"] == fresh["session_id"]
+
+
+# ---------------------------------------------------------------------------
 # Manager-level behaviour
 # ---------------------------------------------------------------------------
 
@@ -306,6 +421,75 @@ def test_in_process_listener_receives_events(service, tmp_path):
         alerts = session.query(Alert).filter_by(session_id="listener-session").count()
     assert points > 0
     assert alerts >= 0  # clean traffic may raise nothing; alerts are covered above
+
+
+def test_listeners_can_be_removed_and_never_break_the_replay(service, tmp_path):
+    """The console detaches its listener when a browser client goes away; a broken one is isolated."""
+    original_url = database.engine().url.render_as_string(hide_password=True)
+    database.init(f"sqlite:///{(tmp_path / 'listeners.db').as_posix()}")
+    received: dict[str, list[str]] = {"kept": [], "removed": []}
+
+    def broken(event: dict) -> None:
+        raise RuntimeError("a broken listener")
+
+    def kept(event: dict) -> None:
+        received["kept"].append(event["type"])
+
+    async def removed(event: dict) -> None:
+        received["removed"].append(event["type"])
+
+    async def scenario() -> None:
+        manager = ReplayManager(service)
+        manager.start(speed=0.0, update_every=5, max_tracks=1, max_messages_per_track=400, session_id="one")
+        for listener in (broken, kept, removed):  # sync and async, the healthy and the broken, on one session
+            manager.add_listener("one", listener)
+        session = manager._sessions["one"]
+        while len(received["kept"]) < 2 and not session.task.done():  # noqa: SLF001  (wait for the replay itself)
+            await asyncio.sleep(0.05)
+        assert "track_update" in received["kept"]  # the broken one stopped neither the replay nor the others
+
+        manager.remove_listener("one", removed)
+        await asyncio.sleep(0.1)  # async listeners are scheduled as tasks: let the ones already queued land
+        landed, kept_before = len(received["removed"]), len(received["kept"])
+        await session.task
+        await asyncio.sleep(0.1)
+        assert len(received["kept"]) > kept_before and "session" in received["kept"]  # the replay carried on
+        assert len(received["removed"]) == landed  # detached: nothing new reached it
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        database.init(original_url)
+
+
+def test_database_from_an_older_version_gains_the_new_columns(tmp_path):
+    """``create_all`` never alters tables, so a database file kept across versions is upgraded in place."""
+    path = tmp_path / "legacy.db"
+    url = f"sqlite:///{path.as_posix()}"
+    engine = create_engine(url)
+    with engine.begin() as connection:  # the table as an earlier version wrote it: no inspector columns
+        connection.execute(text(
+            "CREATE TABLE track_point (id INTEGER PRIMARY KEY, session_id VARCHAR(64), icao24 VARCHAR(6), "
+            "timestamp VARCHAR(40), latitude FLOAT, longitude FLOAT, altitude FLOAT, velocity FLOAT, heading FLOAT, "
+            "vertical_rate FLOAT, risk_score FLOAT, confidence FLOAT, severity VARCHAR(16), attack_type VARCHAR(32), "
+            "data_source VARCHAR(32), is_alert BOOLEAN)"
+        ))
+        connection.execute(text(
+            "INSERT INTO track_point (session_id, icao24, timestamp, latitude, longitude) "
+            "VALUES ('legacy', '41a992', '2026-01-01T00:00:00', 40.0, -74.0)"
+        ))
+    engine.dispose()
+
+    database.init(url)
+    try:
+        columns = {column["name"] for column in inspect(database.engine()).get_columns("track_point")}
+        assert {"ml_score", "physics_risk", "physics_rules", "cross_source", "family_confidence"} <= columns
+        assert {"replay_session", "alert"} <= set(inspect(database.engine()).get_table_names())
+        with database.session_scope() as session:
+            row = session.query(models.TrackPoint).filter_by(session_id="legacy").one()
+            assert row.cross_source is None and row.physics_rules is None  # old rows read as never written
+    finally:
+        reset_database()
 
 
 def test_latency_of_a_full_update(service):

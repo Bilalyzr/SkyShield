@@ -77,17 +77,22 @@ the checkout, so there is nothing to install besides the dependencies.
 │   │   └── sequence_model.py LSTM autoencoder and sequence classifier (F3)
 │   └── evaluation/       Reserved for the extended evaluation exports            (planned)
 ├── backend/              FastAPI application, persistence and replay engine
-│   ├── main.py           REST + WebSocket API, app factory, `python -m backend.main`
-│   ├── database.py       SQLite engine and session management
+│   ├── main.py           REST + WebSocket API, app factory, mounts the console; `python -m backend.main`
+│   ├── database.py       SQLite engine, session management, in-place schema alignment
 │   ├── models.py         ReplaySession, Alert and TrackPoint schema
 │   ├── inference_service.py  Load-once detectors; bootstraps itself on first run
-│   └── replay_manager.py Async replay with live attack injection
-├── ui/                   NiceGUI console: layout, map view, alert drawer,
-│                         robustness lab                                           (planned)
+│   └── replay_manager.py Async replay with live attack injection and in-process listeners
+├── ui/                   NiceGUI operator console, mounted onto the FastAPI app
+│   ├── console.py        The page: header, disclaimer banner, three tabs
+│   ├── layout.py         Theme, per-client state, repaint pipeline, in-process API client
+│   ├── map_view.py       Live Airspace Monitor: dark Leaflet map, controls, injector, alert feed
+│   ├── alert_drawer.py   Track & SHAP Inspector: slide-over drawer and its tab
+│   └── robustness_lab.py Robustness Lab: E1-E9 charts, headline tiles, CSV export
 ├── scripts/
 │   ├── generate_sample_data.py   Deterministic ADS-B and GNSS sample data
-│   └── run_experiments.py        Multi-seed E1-E9 harness with artifact export
-├── tests/                pytest suite
+│   ├── run_experiments.py        Multi-seed E1-E9 harness with artifact export
+│   └── verify_console.py         Drives the console in a real Chromium (Playwright)
+├── tests/                pytest suite: test_phase*.py, test_api.py, test_ui.py
 ├── data/                 raw/, processed/, models/ (never committed)
 ├── requirements.txt      Pinned dependencies
 ├── pytest.ini
@@ -95,8 +100,8 @@ the checkout, so there is nothing to install besides the dependencies.
 └── README.md
 ```
 
-`Dockerfile` and `docker-compose.yml` are added together with the server entry
-point. The contents of `data/` are never committed.
+`Dockerfile` and `docker-compose.yml` follow in the packaging phase. The
+contents of `data/` are never committed.
 
 ## Safety, legal and provenance guardrails
 
@@ -372,7 +377,13 @@ a standard deviation.
 | WS     | `/ws/stream/{session_id}`       | Stream state vectors, physics flags and fused risk scores       |
 | POST   | `/api/v1/replay/start`          | Start a replay session, optionally with pre-armed attacks       |
 | POST   | `/api/v1/replay/stop`           | Stop a running session                                          |
+| GET    | `/api/v1/replay/sessions`      | Every session of this process, with live status and counters    |
+| POST   | `/api/v1/replay/pause`         | Freeze a running session (`resume` continues it, `speed` re-paces it) |
+| GET    | `/api/v1/replay/aircraft`      | Latest verdict and provenance per aircraft of a session         |
+| GET    | `/api/v1/replay/attackable`    | Aircraft a live attack can still target                         |
 | GET    | `/api/v1/tracks/{icao24}`       | Telemetry, kinematic derivatives and risk timeline for a track  |
+| GET    | `/api/v1/tracks`               | Trajectories and latest verdicts of several aircraft at once    |
+| GET    | `/api/v1/inspector/{icao24}`   | Everything the inspector drawer shows for one track             |
 | GET    | `/api/v1/alerts`                | Paginated alerts, filterable by severity, attack class and provenance |
 | GET    | `/api/v1/alerts/{id}/explain`   | Top SHAP attributions, triggered rules, cross-source residuals   |
 | POST   | `/api/v1/simulate/attack`       | Inject a software attack into a chosen track during a demo       |
@@ -384,11 +395,15 @@ header; bodies that report state embed the full banner. Alerts inherit the
 strongest provenance tag inside their window, so a drift that jumps back to the
 true track is still attributed to the attack that caused it.
 
-### Serving the backend
+### Serving the backend and the console
 
 ```bash
-python -m backend.main        # first run bootstraps the serving models (~20 s), then serves
+python -m backend.main              # first run bootstraps the serving models (~20 s), then serves
+uvicorn backend.main:app --reload   # the same application, reloaded on every edit
 ```
+
+One process serves the REST API, the WebSocket and the operator console:
+open `http://127.0.0.1:8000/` for the console and `/docs` for the API reference.
 
 The inference service loads the XGBoost detector, the hardened LSTM, the
 physics engine, the fusion calibrator and a SHAP explainer once at startup;
@@ -398,6 +413,40 @@ armed at `replay/start` or injected on demand: `ghost`, `drift`, `replay`,
 `icao_spoofing` and `pgd` (which perturbs the *reported* velocity, track and
 vertical rate in the PGD direction while the position stays true — the
 evasion attempt itself creates the mismatch a defender can see).
+
+## Operator console
+
+The console is NiceGUI mounted straight onto the FastAPI app
+(`ui.run_with(app, title="SkyShield Airspace Integrity Console", dark=True)`).
+The disclaimer banner sits directly under the header on every tab. Three
+tabs, one page:
+
+| Tab | What it shows |
+| --- | ------------- |
+| **Live Airspace Monitor** | A full-height dark Leaflet map (key-free Esri dark basemap, a radar grid underneath if tiles are unavailable) with heading-aware aircraft markers, trails that change colour with the risk (emerald, amber, red), provenance badges in each tooltip, floating Replay Controls (Start / Pause / Reset / Speed), the Live Demo Attack Injector (Ghost, Drift, Replay, ICAO Spoof, PGD; a short drift trips the physics rules within seconds) and the right-hand Live Alert Feed with severity badges and severity / provenance filters. |
+| **Track & SHAP Inspector** | Click a marker or an alert row: a non-modal slide-over drawer with the risk gauge, confidence and provenance badges, the fusion breakdown (ML anomaly vs physics vs cross-source), the triggered physics rules as red cards, an altitude / ground speed / risk timeline and the top-5 SHAP drivers. It follows the replay while open. The tab itself lists every aircraft and alert of the session. |
+| **Robustness Lab** | Headline tiles and eight interactive charts for E1–E9 (detector comparison, RQ1–RQ5, attack-family recall, CPU latency), the summary table and an **Export summary CSV** button. It reads `data/artifacts/experiment_metrics.json`; run `python -m scripts.run_experiments` first if the view says so. |
+
+A five-minute demo: press **Start**; click a marker to open the inspector;
+pick a target and fire **Position Drift** (Short) in the injector and watch the
+aircraft turn red, the alert appear in the feed and the SHAP drivers fill in;
+pause, resume, change the speed, reset; finish in the Robustness Lab.
+
+How it stays smooth: the replay engine hands every event to each open console
+tab in-process. A listener only folds the event into that tab's state and
+raises a flag; a timer repaints at most eight times a second, and each painter
+updates existing elements (a marker moves, a trail appends a point, a label
+changes text) instead of rebuilding the page. Tab switches never lose the map
+or the charts.
+
+To verify all of it in a real Chromium — start, inspect, inject until an alert
+is raised, pause, reset, lab charts, CSV download, and zero page, console or
+request errors — run, with the server up:
+
+```bash
+python -m playwright install chromium                                  # once
+python scripts/verify_console.py --screenshots data/artifacts/screenshots
+```
 
 ## Getting started
 
@@ -414,7 +463,9 @@ python -m pytest
 
 `pytest.ini` puts the repository root on the import path, so the suite runs
 without installing the packages. Scripts and pipeline stages are run as
-`python -m <module>` from the repository root for the same reason.
+`python -m <module>` from the repository root for the same reason. The browser
+check of the console additionally needs Playwright's Chromium
+(`python -m playwright install chromium`); the pytest suite does not.
 
 ### Generate the sample data and build the dataset
 
@@ -481,4 +532,5 @@ The system is built in the order below. Each phase ends with its tests passing.
 | 2     | Attack simulator, RF/XGBoost and LSTM detectors, GNSS module       | Initial E1/E2 smoke benchmarks           | Done    |
 | 3     | Adversarial lab, fusion, explainability, E1-E9 harness             | Robustness results and artifact export   | Done    |
 | 4     | FastAPI backend, SQLite persistence, async replay engine           | Working API contract and live replay     | Done    |
-| 5     | NiceGUI console, Docker packaging, end-to-end demo                 | Console and container stack             | Planned |
+| 5     | NiceGUI operator console (monitor, inspector, robustness lab)       | Dark-mode console verified in a browser  | Done    |
+| 6     | Docker packaging, end-to-end demo                                   | Container stack                         | Planned |

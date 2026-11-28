@@ -137,6 +137,12 @@ class TrackPoint(Base):
     attack_type: Mapped[str] = mapped_column(String(32), default="")
     data_source: Mapped[str] = mapped_column(String(32), default=config.DataSource.SIMULATED_CLEAN.value)
     is_alert: Mapped[bool] = mapped_column(Boolean, default=False)
+    # the three evidence streams behind the fused risk, for the inspector
+    ml_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    physics_risk: Mapped[float | None] = mapped_column(Float, nullable=True)
+    physics_rules: Mapped[str] = mapped_column(String(256), default="")
+    cross_source: Mapped[float | None] = mapped_column(Float, nullable=True)
+    family_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     def as_dict(self) -> dict:
         return {
@@ -155,4 +161,9 @@ class TrackPoint(Base):
             "attack_type": self.attack_type,
             "data_source": self.data_source,
             "is_alert": self.is_alert,
+            "ml_score": self.ml_score,
+            "physics_risk": self.physics_risk,
+            "physics_rules": [rule for rule in self.physics_rules.split(",") if rule],
+            "cross_source": self.cross_source,
+            "family_confidence": self.family_confidence,
         }

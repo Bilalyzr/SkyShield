@@ -10,6 +10,7 @@ Run from the repository root::
 from __future__ import annotations
 
 import json
+import weakref
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,32 @@ from ml_pipeline import config
 
 API = config.API_PREFIX
 VERSION = config.PROJECT_VERSION
+
+#: Per-application state (service, replay manager, artifacts path), keyed by
+#: app so the in-process console can reach the same manager the API uses.
+_APP_STATES: dict[Any, Any] = weakref.WeakKeyDictionary()
+
+
+def replay_manager_handle(app: FastAPI | None = None) -> ReplayManager:
+    """The live :class:`ReplayManager` of ``app`` (the mounted console's bridge)."""
+    state = _APP_STATES.get(app if app is not None else _default_app())
+    if state is None or state["manager"] is None:
+        raise RuntimeError("application not started; the replay manager exists after startup")
+    return state["manager"]
+
+
+def inference_service(app: FastAPI | None = None) -> InferenceService:
+    """The loaded :class:`InferenceService` of ``app``."""
+    state = _APP_STATES.get(app if app is not None else _default_app())
+    if state is None or state["service"] is None:
+        raise RuntimeError("application not started; models exist after startup")
+    return state["service"]
+
+
+def _default_app() -> FastAPI:
+    from backend.main import app
+
+    return app
 
 
 # ---------------------------------------------------------------------------
@@ -57,6 +84,11 @@ class ReplayStopRequest(BaseModel):
     session_id: str
 
 
+class ReplaySpeedRequest(BaseModel):
+    session_id: str
+    speed: float = Field(ge=0, le=200)
+
+
 # ---------------------------------------------------------------------------
 # Application factory
 # ---------------------------------------------------------------------------
@@ -80,6 +112,7 @@ def create_app(
     )
 
     state: dict[str, Any] = {"service": service, "manager": None, "artifacts_path": artifacts_path}
+    _APP_STATES[app] = state  # lets the in-process console reach the live manager
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -163,6 +196,37 @@ def create_app(
         except KeyError:
             raise HTTPException(status_code=404, detail=f"unknown session {request.session_id}") from None
         return info
+
+    @app.get(f"{API}/replay/sessions", tags=["replay"])
+    def replay_sessions() -> dict:
+        return {"banner": config.SAFETY_BANNER, "items": manager().list_sessions()}
+
+    @app.post(f"{API}/replay/pause", tags=["replay"])
+    def replay_pause(request: ReplayStopRequest) -> dict:
+        try:
+            return manager().pause(request.session_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"unknown session {request.session_id}") from None
+        except RuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+
+    @app.post(f"{API}/replay/resume", tags=["replay"])
+    def replay_resume(request: ReplayStopRequest) -> dict:
+        try:
+            return manager().resume(request.session_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"unknown session {request.session_id}") from None
+        except RuntimeError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+
+    @app.post(f"{API}/replay/speed", tags=["replay"])
+    def replay_speed(request: ReplaySpeedRequest) -> dict:
+        try:
+            return manager().set_speed(request.session_id, request.speed)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"unknown session {request.session_id}") from None
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
 
     # -- tracks and alerts ------------------------------------------------------
 
@@ -263,6 +327,131 @@ def create_app(
         payload = json.loads(path.read_text(encoding="utf-8"))
         return {"banner": config.SAFETY_BANNER, "available": True, "export": payload}
 
+    # -- console support -------------------------------------------------------
+
+    def unknown_session(session_id: str | None) -> HTTPException:
+        return HTTPException(status_code=404, detail=f"unknown session {session_id}")
+
+    @app.get(f"{API}/replay/aircraft", tags=["replay"])
+    def replay_aircraft(session_id: str, db: Session = Depends(database.get_session)) -> dict:
+        """The aircraft of one session with their latest verdict and provenance."""
+        replay = manager()
+        if not replay.exists(session_id):
+            raise unknown_session(session_id)
+        replay.flush(session_id)  # live aircraft may still be in the write buffer
+        points = db.query(models.TrackPoint).filter(models.TrackPoint.session_id == session_id).order_by(models.TrackPoint.id).all()
+        latest: dict[str, models.TrackPoint] = {}
+        counts: dict[str, int] = {}
+        for point in points:
+            latest[point.icao24] = point
+            counts[point.icao24] = counts.get(point.icao24, 0) + 1
+        planned = replay.plan(session_id)
+        items = [
+            {**latest[identity].as_dict(), "updates": counts[identity], "messages": planned.get(identity)}
+            for identity, point in latest.items()
+        ]
+        return {"banner": config.SAFETY_BANNER, "session_id": session_id, "items": items}
+
+    @app.get(f"{API}/replay/attackable", tags=["replay"])
+    def replay_attackable(session_id: str) -> dict:
+        """Aircraft a live attack can still target: ``{icao24: messages_remaining}``."""
+        replay = manager()
+        if not replay.exists(session_id):
+            raise unknown_session(session_id)
+        return {"banner": config.SAFETY_BANNER, "session_id": session_id, "items": replay.attackable(session_id)}
+
+    @app.get(f"{API}/tracks", tags=["tracks"])
+    def tracks(
+        icao24: str | None = Query(default=None, description="comma-separated identities; every session aircraft when omitted"),
+        session_id: str | None = Query(default=None),
+        limit: int = Query(default=4000, ge=1, le=20000),
+        db: Session = Depends(database.get_session),
+    ) -> dict:
+        """Persisted trajectories of several aircraft at once (the console's trails).
+
+        Each entry carries the aircraft's latest full verdict and its trail as
+        ``[latitude, longitude, risk_score]`` rows in arrival order.
+        """
+        replay = manager()
+        if session_id and replay.exists(session_id):
+            replay.flush(session_id)
+        query = db.query(models.TrackPoint)
+        if session_id:
+            query = query.filter(models.TrackPoint.session_id == session_id)
+        identities = [identity.strip().lower() for identity in (icao24 or "").split(",") if identity.strip()]
+        if identities:
+            query = query.filter(models.TrackPoint.icao24.in_(identities))
+        grouped: dict[str, list[models.TrackPoint]] = {}
+        for point in query.order_by(models.TrackPoint.id).limit(limit).all():
+            grouped.setdefault(point.icao24, []).append(point)
+        return {
+            "banner": config.SAFETY_BANNER, "session_id": session_id,
+            "tracks": {
+                identity: {
+                    "latest": rows[-1].as_dict(),
+                    "trail": [[point.latitude, point.longitude, point.risk_score] for point in rows],
+                }
+                for identity, rows in grouped.items()
+            },
+        }
+
+    @app.get(f"{API}/inspector/{{icao24}}", tags=["tracks"])
+    def inspector(icao24: str, session_id: str | None = None,
+                  alert_id: int | None = None, db: Session = Depends(database.get_session)) -> dict:
+        """Everything the inspector drawer shows for one aircraft.
+
+        The fusion breakdown is read back from the persisted track point, so
+        the console shows the evidence the detector actually used.
+        """
+        identity = icao24.strip().lower()
+        if session_id and manager().exists(session_id):
+            manager().flush(session_id)  # before the first read, so a live aircraft is never "unknown"
+
+        query = db.query(models.TrackPoint).filter(models.TrackPoint.icao24 == identity)
+        if session_id:
+            query = query.filter(models.TrackPoint.session_id == session_id)
+        points = query.order_by(models.TrackPoint.id).all()
+        if not points:
+            raise HTTPException(status_code=404, detail=f"no track points for {identity}")
+
+        # The explanation belongs to the track it was raised on: with a session given, an
+        # alert from an earlier replay of the same aircraft must never leak in.
+        alerts = db.query(models.Alert).filter(models.Alert.icao24 == identity)
+        if session_id:
+            alerts = alerts.filter(models.Alert.session_id == session_id)
+        alert = db.get(models.Alert, alert_id) if alert_id is not None else None
+        if alert is not None and (alert.icao24 != identity or (session_id and alert.session_id != session_id)):
+            alert = None
+        if alert is None:
+            alert = alerts.order_by(models.Alert.risk_score.desc()).first()
+        if alert is not None and session_id is None:
+            points = [point for point in points if point.session_id == alert.session_id]
+
+        latest = points[-1]
+        return {
+            "banner": config.SAFETY_BANNER,
+            "icao24": identity,
+            "session_id": latest.session_id,
+            "risk_score": float(latest.risk_score or 0.0),
+            "confidence": float(latest.confidence or 0.0),
+            "severity": latest.severity or "low",
+            "attack_type": latest.attack_type or "",
+            "data_source": latest.data_source,
+            "family_confidence": latest.family_confidence,
+            "provenance_seen": sorted({point.data_source for point in points}),
+            "fusion": {
+                "ml_anomaly": float(latest.ml_score or 0.0),
+                "physics": float(latest.physics_risk or 0.0),
+                "cross_source": float(latest.cross_source or 0.0),
+            },
+            "physics_violations": [rule for rule in (alert.physics_violations_json if alert is not None
+                                                      else latest.physics_rules or "[]").strip("[]").replace('"', "").split(",") if rule],
+            "shap_drivers": json.loads(alert.shap_drivers_json) if alert is not None else [],
+            "alert": alert.as_dict() if alert is not None else None,
+            "alert_timestamp": alert.timestamp if alert is not None else None,
+            "timeline": [point.as_dict() for point in points],
+        }
+
     # -- websocket stream ----------------------------------------------------------
 
     @app.websocket(config.WS_STREAM_PATH)
@@ -289,11 +478,23 @@ def create_app(
     return app
 
 
+def _mount_console(app: FastAPI) -> None:
+    """Mount the NiceGUI operator console. Called after every route exists.
+
+    The console must come last: ``ui.run_with`` mounts at ``/`` and claims any
+    path no earlier route owns.
+    """
+    from ui import console
+
+    console.mount(app)
+
+
 app = create_app()
+_mount_console(app)
 
 
 def main() -> None:
-    """Serve the API with uvicorn (the NiceGUI console mounts here in a later phase)."""
+    """Serve the API and the mounted console with uvicorn."""
     import uvicorn
 
     uvicorn.run("backend.main:app", host=config.settings.host, port=config.settings.port,

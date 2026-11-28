@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -30,7 +30,28 @@ def init(url: str) -> Engine:
     )
     _session_factory = sessionmaker(bind=_engine, expire_on_commit=False)
     models.Base.metadata.create_all(_engine)
+    _align_schema(_engine)
     return _engine
+
+
+def _align_schema(engine: Engine) -> None:
+    """Add model columns that tables created by an older version still lack.
+
+    ``create_all`` never alters existing tables, so a database file kept across
+    versions would otherwise fail with "no such column" on the first query.
+    SQLite's ``ADD COLUMN`` appends nullable columns; older rows read as NULL.
+    """
+    inspector = inspect(engine)
+    with engine.begin() as connection:
+        for table in models.Base.metadata.sorted_tables:
+            if not inspector.has_table(table.name):
+                continue
+            present = {column["name"] for column in inspector.get_columns(table.name)}
+            for column in table.columns:
+                if column.name in present or column.primary_key:
+                    continue
+                type_sql = column.type.compile(engine.dialect)
+                connection.execute(text(f"ALTER TABLE {table.name} ADD COLUMN {column.name} {type_sql}"))
 
 
 def engine() -> Engine:

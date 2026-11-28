@@ -26,6 +26,10 @@ Everything is software simulation over recorded data; injected rows carry the
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 
@@ -35,13 +39,18 @@ import pandas as pd
 from backend import database, models
 from backend.inference_service import InferenceService
 from ml_pipeline import adversarial_lab, config, features, geo, ingestion
-from ml_pipeline import adversarial_lab, config, geo, ingestion
+
+_log = logging.getLogger("skyshield.replay")
 
 INJECTABLE_FAMILIES = ("ghost", "drift", "replay", "icao_spoofing", "pgd")
 DEFAULT_UPDATE_EVERY = 5
 DEFAULT_MAX_TRACKS = 8
 DEFAULT_MAX_MESSAGES_PER_TRACK = 400
 POINT_FLUSH_BATCH = 200
+MAX_STEP_WAIT = 5.0
+"""Longest wall-clock wait for a single message (seconds). A longer coverage
+gap between two messages is skipped: the stream then waits this long once and
+continues at its normal pace instead of bursting to catch up."""
 
 _default_tracks_cache: dict[str, pd.DataFrame] | None = None
 
@@ -78,12 +87,18 @@ class _SessionState:
     speed: float = 20.0
     update_every: int = DEFAULT_UPDATE_EVERY
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    pause_event: asyncio.Event = field(default_factory=asyncio.Event)
+    """Set while paused; the loop parks on it before the next message."""
     task: asyncio.Task | None = None
     updates_sent: int = 0
     alerts_raised: int = 0
     attacks_injected: int = 0
     rng: np.random.Generator = field(default_factory=lambda: np.random.default_rng(config.DEFAULT_SEED))
     used_identities: set[str] = field(default_factory=set)
+    pending_points: list = field(default_factory=list)
+    """Track points computed but not yet written; flushed in batches or on demand."""
+    write_lock: threading.Lock = field(default_factory=threading.Lock)
+    """Serialises the loop's appends against on-demand flushes from API threads."""
 
 
 class ReplayManager:
@@ -145,13 +160,79 @@ class ReplayManager:
                 row.status, row.stopped_utc = "stopped", models.utc_now_iso()
         return self.session_info(session_id)
 
+    def pause(self, session_id: str) -> dict:
+        """Freeze a running replay in place (resume with :meth:`resume`)."""
+        state = self._require(session_id)
+        if not self.is_running(session_id):
+            raise RuntimeError(f"session {session_id} is not running")
+        state.pause_event.set()
+        self._set_status(session_id, "paused")
+        return self.session_info(session_id)
+
+    def resume(self, session_id: str) -> dict:
+        state = self._require(session_id)
+        if not state.pause_event.is_set():
+            raise RuntimeError(f"session {session_id} is not paused")
+        state.pause_event.clear()
+        self._set_status(session_id, "running")
+        return self.session_info(session_id)
+
+    def set_speed(self, session_id: str, speed: float) -> dict:
+        """Change the pacing multiplier of a live session."""
+        state = self._require(session_id)
+        if speed < 0:
+            raise ValueError("speed must be non-negative")
+        state.speed = float(speed)
+        with database.session_scope() as session:
+            session.query(models.ReplaySession).filter_by(session_id=session_id).one().speed = float(speed)
+        return self.session_info(session_id)
+
+    def _set_status(self, session_id: str, status: str) -> None:
+        with database.session_scope() as session:
+            session.query(models.ReplaySession).filter_by(session_id=session_id).one().status = status
+
+    def list_sessions(self) -> list[dict]:
+        """Every session of this process, newest first, with live statuses."""
+        return [self.session_info(session_id) for session_id in reversed(list(self._sessions))]
+
+    def latest_session(self) -> _SessionState | None:
+        """The most recently started session, whether running or finished."""
+        return self._sessions[next(reversed(self._sessions))] if self._sessions else None
+
+    def prune_finished(self) -> None:
+        """Forget sessions whose task has ended so they are never re-adopted."""
+        for session_id, state in list(self._sessions.items()):
+            if state.task is not None and state.task.done():
+                self._sessions.pop(session_id, None)
+
     def session_info(self, session_id: str) -> dict | None:
+        """A session's descriptor; its ``status`` reflects the live task.
+
+        The stored row can outlive the task that wrote it (a restart leaves
+        rows saying "running"), so a "running"/"paused" row is demoted to
+        "stopped" whenever no live task backs it.
+        """
         state = self._sessions.get(session_id)
         if state is None:
             return None
         with database.session_scope() as session:
             row = session.query(models.ReplaySession).filter_by(session_id=session_id).one()
-            return row.as_dict()
+            info = row.as_dict()
+            if info["status"] in {"running", "paused"}:
+                if state.pause_event.is_set() and self.is_running(session_id):
+                    info["status"] = row.status = "paused"
+                elif not self.is_running(session_id):
+                    info["status"] = row.status = "stopped"
+                    row.stopped_utc = row.stopped_utc or models.utc_now_iso()
+                else:
+                    info["status"] = row.status = "running"
+        # the row only receives the counters when the session ends; while it
+        # runs, report the live ones so callers never see zeros for live traffic
+        if info["status"] in {"running", "paused"}:
+            info["updates_sent"], info["alerts_raised"], info["attacks_injected"] = (
+                state.updates_sent, state.alerts_raised, state.attacks_injected)
+            info["speed"] = state.speed
+        return info
 
     def status(self, session_id: str) -> str | None:
         info = self.session_info(session_id)
@@ -186,6 +267,12 @@ class ReplayManager:
         """In-process subscriber (the NiceGUI console): async or sync callable."""
         self._require(session_id).listeners.append(listener)
 
+    def remove_listener(self, session_id: str | None, listener) -> None:
+        """Detach a subscriber, e.g. when its browser client goes away."""
+        state = self._sessions.get(session_id) if session_id else None
+        if state is not None and listener in state.listeners:
+            state.listeners.remove(listener)
+
     async def _broadcast(self, state: _SessionState, event: dict) -> None:
         for queue in list(state.queues):
             try:
@@ -195,16 +282,25 @@ class ReplayManager:
         for listener in list(state.listeners):
             try:
                 result = listener(event)
-                if asyncio.iscoroutine(result):
-                    await result
             except Exception:  # a broken listener must not stall the replay either
-                pass
+                _log.exception("replay listener %r raised on %s", listener, event.get("type"))
+                continue
+            if inspect.iscoroutine(result):
+                # scheduled rather than awaited: listener work never delays the stream
+                task = asyncio.get_running_loop().create_task(result)
+                task.add_done_callback(_log_task_error)
 
     # -- the replay loop ----------------------------------------------------
 
     async def _run(self, state: _SessionState) -> None:
-        pending_points: list[models.TrackPoint] = []
-        last_timestamp: pd.Timestamp | None = None
+        pending_points = state.pending_points
+        # The schedule interleaves every aircraft by timestamp, so the pacing
+        # reference is the wall clock at the *previous message*, not the
+        # previous message's timestamp (which belongs to a different track).
+        # Replay time advances with the merged stream: each message waits for
+        # its recorded offset from the stream's first message, divided by speed.
+        stream_start: pd.Timestamp | None = None
+        wall_start: float | None = None
         try:
             with database.session_scope() as session:
                 row = session.query(models.ReplaySession).filter_by(session_id=state.session_id).one()
@@ -212,14 +308,31 @@ class ReplayManager:
             for identity, position in state.schedule:
                 if state.stop_event.is_set():
                     break
+                while state.pause_event.is_set() and not state.stop_event.is_set():
+                    await asyncio.sleep(0.05)
+                if state.stop_event.is_set():
+                    break
                 message = state.source_rows[identity].iloc[[position]]
                 state.prefixes.setdefault(identity, []).append(message)
                 stamp = state.source_rows[identity]["timestamp"].iat[position]
-                if state.speed > 0 and last_timestamp is not None:
-                    delay = (stamp - last_timestamp).total_seconds() / state.speed
-                    if 0 < delay < 5.0:  # never stall on a coverage gap
-                        await asyncio.sleep(delay)
-                last_timestamp = stamp
+                if state.speed > 0:
+                    if stream_start is None:
+                        stream_start, wall_start = stamp, time.perf_counter()
+                    else:
+                        # where the stream should be now vs. where it is
+                        due = wall_start + (stamp - stream_start).total_seconds() / state.speed
+                        lag = due - time.perf_counter()
+                        if lag > MAX_STEP_WAIT:
+                            # coverage gap: skip ahead of it, but keep the normal
+                            # message spacing afterwards (no burst to catch up)
+                            wall_start += lag - MAX_STEP_WAIT
+                            lag = MAX_STEP_WAIT
+                        elif lag < -MAX_STEP_WAIT:
+                            # more than a gap behind (slow consumer or a speed
+                            # change): re-anchor the schedule to now
+                            wall_start += lag + MAX_STEP_WAIT
+                        if lag > 0:
+                            await asyncio.sleep(lag)
                 received = len(state.prefixes[identity])
                 if received % state.update_every:
                     continue
@@ -262,6 +375,9 @@ class ReplayManager:
             heading=_optional(latest, "heading"), vertical_rate=_optional(latest, "vertical_rate"),
             risk_score=verdict.risk_score, confidence=verdict.confidence, severity=verdict.severity,
             attack_type=attack_type, data_source=data_source, is_alert=verdict.is_alert,
+            ml_score=verdict.ml_score, physics_risk=verdict.physics_risk,
+            physics_rules=",".join(verdict.physics_rules), cross_source=verdict.cross_source_score,
+            family_confidence=verdict.family_confidence,
         )
         state.updates_sent += 1
         await self._broadcast(state, {
@@ -302,9 +418,10 @@ class ReplayManager:
             with database.session_scope() as session:
                 session.add(alert)
 
-        pending.append(point)
-        if len(pending) >= POINT_FLUSH_BATCH:
-            self._flush(pending)
+        with state.write_lock:
+            pending.append(point)
+            if len(pending) >= POINT_FLUSH_BATCH:
+                self._flush(pending)
 
     async def _finish(self, state: _SessionState, status: str, pending: list[models.TrackPoint], note: str | None = None) -> None:
         self._flush(pending)
@@ -318,6 +435,18 @@ class ReplayManager:
         await self._broadcast(state, {"type": "session", "banner": config.SAFETY_BANNER,
                                       "session_id": state.session_id, "status": status,
                                       "updates_sent": state.updates_sent, "alerts_raised": state.alerts_raised})
+
+    def flush(self, session_id: str | None = None) -> None:
+        """Write every pending track point of ``session_id`` (or of all sessions).
+
+        Points are normally written in batches; a reader that needs the latest
+        state — the inspector drawer — calls this first so it never sees a
+        live aircraft as "no track points". Safe from API worker threads.
+        """
+        for identity, state in list(self._sessions.items()):
+            if session_id is None or identity == session_id:
+                with state.write_lock:
+                    self._flush(state.pending_points)
 
     def _flush(self, pending: list[models.TrackPoint]) -> None:
         if not pending:
@@ -343,6 +472,22 @@ class ReplayManager:
             "pgd": self._inject_pgd,
         }
         return handlers[family](state, target, messages)
+
+    def attackable(self, session_id: str) -> dict[str, int]:
+        """Aircraft a live session can still target: ``{icao24: messages_remaining}``."""
+        state = self._sessions.get(session_id)
+        if state is None or not self.is_running(session_id):
+            return {}
+        return {
+            identity: len(self._remaining(state, identity))
+            for identity in state.source_rows
+            if len(self._remaining(state, identity)) >= 2
+        }
+
+    def plan(self, session_id: str | None) -> dict[str, int]:
+        """``{icao24: planned messages}`` of a session this process knows (else empty)."""
+        state = self._sessions.get(session_id) if session_id else None
+        return {identity: int(len(frame)) for identity, frame in state.source_rows.items()} if state else {}
 
     def _pick_victim(self, state: _SessionState, target: str | None, *, min_emitted: int = 0, min_remaining: int = 2) -> str:
         if target is not None:
@@ -500,6 +645,12 @@ class ReplayManager:
             state.stop_event.set()
             if state.task:
                 state.task.cancel()
+
+
+def _log_task_error(task: asyncio.Task) -> None:
+    """Surface an exception from a scheduled listener (it would otherwise vanish)."""
+    if not task.cancelled() and task.exception() is not None:
+        _log.error("replay listener task failed", exc_info=task.exception())
 
 
 def _optional(row: pd.Series, column: str) -> float | None:

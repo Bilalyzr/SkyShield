@@ -40,3 +40,5 @@ matplotlib==3.11.2        # required alongside SHAP: without it SHAP installs a
 pytest==9.2.0
 httpx2==2.16.2            # HTTP client behind the API TestClient
 psutil==7.2.2             # RAM and CPU utilisation for experiment E8
+playwright==1.65.2        # drives the console in a real Chromium (scripts/verify_console.py);
+                          # needs its browser once: python -m playwright install chromium

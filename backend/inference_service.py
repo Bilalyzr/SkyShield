@@ -64,7 +64,13 @@ class TrackVerdict:
     physics_risk: float
     physics_rules: tuple[str, ...]
     latency_ms: float
+    cross_source_score: float = 0.0
+    """Always 0 during replay: the console shows it as an unfused stream."""
     banner: str = config.SAFETY_BANNER
+
+    def components(self) -> dict[str, float]:
+        """The three evidence streams behind the fused risk, in 0-1."""
+        return {"ml_anomaly": self.ml_score, "physics": self.physics_risk, "cross_source": self.cross_source_score}
 
 
 class InferenceService:
@@ -290,11 +296,43 @@ class InferenceService:
         if len(dataset.tabular) == 0:
             return []
         row = dataset.tabular.tail(1)
+        return self.explain_window(row)
+
+    def explain_window(self, row: pd.DataFrame) -> list[dict]:
+        """Top SHAP drivers of one already-built window row."""
         matrix = row[list(self.xgb.feature_names)].to_numpy(dtype="float64")
         values = np.asarray(self._explainer.shap_values(matrix))
         if values.ndim == 3:  # binary forests return (rows, features, classes)
             values = values[:, :, -1]
         return explainability._ranked(np.asarray(self.xgb.feature_names), values[0], explainability.TOP_K)
+
+    def timeline(self, track: pd.DataFrame, every: int = 5) -> pd.DataFrame:
+        """Per-window verdicts over a whole track, for the inspector's charts.
+
+        Runs the same physics, ML and fusion calls as :meth:`update` on every
+        ``every``-th window so the plotted risk curve is the served curve.
+        """
+        dataset = features.build_windows(track, features.WindowConfig())
+        if len(dataset.tabular) == 0:
+            return pd.DataFrame()
+        tabular = dataset.tabular.iloc[::every]
+        physics_rows = physics.assess_windows(tabular)
+        ml_scores = self.xgb.probabilities(self.scaler.transform_tabular(tabular))[:, 1]
+        components = fusion_module.make_components(
+            ml_scores, physics_rows["physics_risk"].to_numpy(), np.zeros(len(tabular))
+        )
+        probabilities = self.fusion.probabilities(components)
+        return pd.DataFrame({
+            "timestamp": tabular["timestamp"].astype("str"),
+            "altitude": tabular["altitude_mean"].to_numpy(),
+            "velocity": tabular["speed_mps_mean"].to_numpy(),
+            "risk_score": self.fusion.risk(components),
+            "confidence": self.fusion.confidence(components),
+            "ml_score": ml_scores,
+            "physics_risk": physics_rows["physics_risk"].to_numpy(),
+            "is_alert": probabilities >= self.fusion.threshold,
+            "physics_rules": physics_rows["physics_rules"].to_numpy(),
+        })
 
     def verify_latency(self, tracks: dict[str, pd.DataFrame], updates: int = 8) -> dict:
         """Assert the per-update budget over a sample of full updates."""
