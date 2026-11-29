@@ -1,9 +1,10 @@
-"""Phase 5: the operator console — state, painters, drawer and lab — without a browser.
+"""Layer 7 - the NiceGUI operator console: state, painters, drawer, lab and the simulated user.
 
-The console is Python driving NiceGUI elements, so its page can be built inside
-a plain ``nicegui.Client`` and its painters run directly; nothing here needs a
-browser or a socket. ``scripts/verify_console.py`` drives the same page in a
-real Chromium on top of that.
+The in-process tests build the page inside a plain ``nicegui.Client`` and run
+its painters directly. The ``user`` tests then open ``/`` of the real
+application with NiceGUI's simulated user: the disclaimer banner, the three
+tabs, the replay controls and the Live Demo Attack Injector, with nothing
+logged at ERROR level.
 """
 
 from __future__ import annotations
@@ -12,24 +13,26 @@ import asyncio
 import csv
 import io
 import json
-
 import math
 import time
 from collections import Counter
-from pathlib import Path
 
-import backend.main  # noqa: F401  importing the app module is what mounts the console page
 import pytest
-from nicegui import Client, helpers
+from nicegui import Client, helpers, ui
 from nicegui.events import GenericEventArguments
-
-from backend.database import reset as reset_database
+from nicegui.testing import User, UserInteraction
 from backend.main import create_app, replay_manager_handle
-from ml_pipeline import config
 from ui import alert_drawer, console, layout, map_view, robustness_lab
+from ml_pipeline import config
+from backend.database import reset as reset_database
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
 
 EMERALD, AMBER, RED = layout.THEME["normal"], layout.THEME["elevated"], layout.THEME["high"]
-REAL_EXPORT = Path(config.DATA.artifacts) / "experiment_metrics.json"
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +127,6 @@ def fake_export() -> dict:
     }
 
 
-# ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------
 
@@ -159,7 +161,7 @@ def test_console_state_folds_events_and_marks_what_changed():
     assert len(state.trails["41a992"]) == layout.TRAIL_CAP  # the oldest points fall off
     assert state.trails["41a992"][-1][0] == pytest.approx(40.0 + (layout.TRAIL_CAP + 24) * 1e-4)
 
-    everything = state.visible_alerts()
+    assert state.visible_alerts() == state.alerts  # the default filters hide nothing
     state.provenance_filter.discard("simulated_attack")
     assert state.visible_alerts() == []
     state.provenance_filter.add("simulated_attack")
@@ -251,6 +253,11 @@ def test_gauge_reports_the_risk_in_the_centre():
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Robustness Lab
+# ---------------------------------------------------------------------------
+
+
 def test_lab_draws_every_chart_from_a_complete_export():
     experiments = fake_export()["experiments"]
     for builder in robustness_lab.CHARTS:
@@ -298,10 +305,9 @@ def test_lab_headlines_summary_and_csv():
     assert all(float(row[3]) >= 0 for row in parsed[1:])
 
 
-@pytest.mark.skipif(not REAL_EXPORT.is_file(), reason="run scripts.run_experiments to produce the export")
-def test_lab_reads_the_generated_export():
-    export = json.loads(REAL_EXPORT.read_text(encoding="utf-8"))
-    experiments = export["experiments"]
+def test_lab_reads_the_generated_export(export):
+    """The Robustness Lab reads the file the harness actually wrote (the session's fast run)."""
+    experiments = export.exported["experiments"]
     for builder in robustness_lab.CHARTS:
         assert builder(experiments).data, builder.__name__
     assert all(value >= 0 for _, value, _ in robustness_lab.kpi_values(experiments))
@@ -309,6 +315,10 @@ def test_lab_reads_the_generated_export():
 
 
 # ---------------------------------------------------------------------------
+# The page, its painters and the drawer (inside a NiceGUI client)
+# ---------------------------------------------------------------------------
+
+
 # The page, its painters and the drawer (inside a NiceGUI client)
 # ---------------------------------------------------------------------------
 
@@ -602,6 +612,11 @@ def test_lab_reports_a_missing_export(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# A real replay through the console's own event -> state -> paint pipeline
+# ---------------------------------------------------------------------------
+
+
 def test_a_live_replay_drives_the_console(service, tmp_path, monkeypatch):
     url = f"sqlite:///{(tmp_path / 'console.db').as_posix()}"
     app = create_app(service=service, database_url=url, bootstrap_if_missing=False)
@@ -658,3 +673,147 @@ def test_a_live_replay_drives_the_console(service, tmp_path, monkeypatch):
 
     asyncio.run(scenario())
     reset_database()
+
+
+# ---------------------------------------------------------------------------
+# The mounted console under NiceGUI's simulated user
+# ---------------------------------------------------------------------------
+
+TAB_PANELS = {"Live Airspace Monitor": "monitor", "Track & SHAP Inspector": "inspector", "Robustness Lab": "lab"}
+
+
+def one(user: User, kind, text: str):
+    """The single element of ``kind`` whose displayed content contains ``text``."""
+    elements = user.find(kind=kind, content=text).elements
+    assert len(elements) == 1, f"expected one {kind.__name__} containing {text!r}, found {len(elements)}"
+    return next(iter(elements))
+
+
+def button_named(user: User, caption: str) -> ui.button:
+    return next(element for element in user.find(kind=ui.button, content=caption).elements if element.text == caption)
+
+
+def click(user: User, element, target=None) -> None:
+    """Click one element with NiceGUI's own dispatch logic (``target``: the option an open select picks)."""
+    UserInteraction(user, {element}, target).click()
+
+
+def choose(user: User, select_label: str, option: str) -> None:
+    """Pick ``option`` in the select labelled ``select_label``: one click opens it, the next picks."""
+    click(user, one(user, ui.select, select_label))
+    click(user, one(user, ui.select, option), option)  # an open select lists its options among its contents
+
+
+async def until(condition, timeout: float, what: str) -> None:
+    """Wait for ``condition`` on the page's own event loop, where the replay and the painters run."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"{what} did not happen within {timeout:.0f} s")
+
+
+async def test_the_simulated_user_sees_the_disclaimer_on_every_tab(user: User):
+    await user.open("/")
+
+    await user.should_see(layout.BANNER)
+    await user.should_see(layout.SIMULATION_BADGE)
+    await user.should_see("Software simulation only — no radio transmission.")
+    tabs = user.find(kind=ui.tab).elements
+    assert {tab.props["label"] for tab in tabs} == set(TAB_PANELS)
+    await user.should_see("REPLAY CONTROLS")
+    await user.should_see("LIVE DEMO ATTACK INJECTOR")
+    await user.should_see("LIVE ALERT FEED")
+
+    click(user, one(user, ui.tab, "Track & SHAP Inspector"))
+    assert user.client.sky_tabs.value == "inspector"
+    await user.should_see("Track & SHAP Inspector")
+    await user.should_see("No replay yet")
+
+    click(user, one(user, ui.tab, "Robustness Lab"))
+    assert user.client.sky_tabs.value == "lab"
+    await user.should_see("Export summary CSV")
+    await until(lambda: any(text.startswith("Loaded 1 seed(s)") for text in texts(user.client, "text-caption")), 10, "the export status")
+    await until(lambda: plotly_count(user.client) == 10, 15, "the lab's charts")
+    await until(lambda: any(value.text not in ("—", "") for value in user.find(kind=ui.label, content="").elements
+                            if "text-h5" in value.classes), 10, "the headline tiles")
+
+    click(user, one(user, ui.tab, "Live Airspace Monitor"))
+    assert user.client.sky_tabs.value == "monitor"
+    for _ in range(2):  # back and forth once more: nothing is created twice
+        click(user, one(user, ui.tab, "Robustness Lab"))
+        click(user, one(user, ui.tab, "Live Airspace Monitor"))
+    assert plotly_count(user.client) == 10
+
+    await user.should_see(layout.BANNER)  # the disclaimer never left the page
+    await user.should_see(layout.SIMULATION_BADGE)
+
+
+async def test_replay_controls_and_the_attack_injector_drive_a_live_replay(user: User):
+    await user.open("/")
+    client = user.client
+    state, airspace = client.sky_state, client.sky_airspace
+
+    # before Start: idle, nothing to replay and nothing to attack
+    assert state.status == "idle" and client.sky_pill.text == "NO REPLAY"
+    start, pause, reset = (button_named(user, caption) for caption in ("Start", "Pause", "Reset"))
+    assert start.enabled and not pause.enabled and not reset.enabled
+    assert not button_named(user, "Inject attack").enabled
+
+    choose(user, "Speed", "200×")  # fast forward: the replay is then bounded by inference, not by the clock
+    assert one(user, ui.select, "Speed").value == 200
+    await until(lambda: state.speed == 200.0, 10, "the speed change reaching the replay state")
+    click(user, start)
+    await until(lambda: user.notify.contains("Replay running"), 10, "the start confirmation")
+    await until(lambda: state.status == "running" and airspace.markers, 90, "a live aircraft on the map")
+    await user.should_see("REPLAY RUNNING")
+    await user.should_see(f"session {state.session_id}")
+    assert not start.enabled and pause.enabled and reset.enabled
+
+    # the injector offers the live aircraft; pick a family and a target through its own controls
+    fire = button_named(user, "Inject attack")
+    await until(lambda: fire.enabled, 90, "an attackable target")
+    target = one(user, ui.select, "Target aircraft")
+    victim, option = next(iter(target.options.items()))
+    choose(user, "Attack family", "Ghost Aircraft")
+    await user.should_see("A shadow aircraft appears on a parallel track under a fresh identity.")
+    choose(user, "Attack family", "Position Drift")
+    await user.should_see("The victim's reported position walks away from its true track.")
+    choose(user, "Target aircraft", option)
+    assert target.value == victim
+    click(user, fire)
+    await until(lambda: user.notify.contains("Position Drift injected into"), 10, "the injection confirmation")
+    assert any(victim.upper() in message for message in user.notify.messages if "injected into" in message)
+
+    # the attacked track turns into an alert in the feed, on the map and in the inspector
+    await until(lambda: alert_rows(client), 120, "an alert row in the feed")
+    await until(lambda: f"ALERTS {len(state.alerts)}" in airspace.hud.text, 10, "the HUD's alert count")
+    assert state.alerts and all(alert["data_source"] == "simulated_attack" for alert in state.alerts)
+    await user.should_see("ATTACK")
+    await user.should_see("CRITICAL")
+    row = alert_rows(client)[0]
+    identity = row_identity(row).lower()
+    click(user, row)
+    await until(lambda: not client.sky_inspector.loading, 15, "the inspector's data")
+    assert client.sky_drawer.value is True and client.sky_inspector.identity == identity
+    assert client.sky_inspector.risk_label.text.startswith("risk ")
+    await user.should_see("TOP 5 SHAP DRIVERS")
+    await user.should_see("PHYSICS RULE VIOLATIONS")
+
+    # Pause freezes a running replay and Start becomes Resume; Reset starts a fresh session
+    click(user, pause)
+    await until(lambda: user.notify.contains("Replay paused") or user.notify.contains("This replay has ended"),
+                10, "the answer to Pause")
+    if user.notify.contains("Replay paused"):
+        await until(lambda: state.status == "paused", 10, "the paused status")
+        assert client.sky_pill.text == "REPLAY PAUSED"
+        assert one(user, ui.button, "Resume").enabled
+        click(user, one(user, ui.button, "Resume"))
+        await until(lambda: user.notify.contains("Replay resumed") and state.status == "running", 10, "resuming")
+    previous = state.session_id
+    click(user, reset)
+    await until(lambda: user.notify.contains("Replay reset"), 10, "the reset confirmation")
+    assert state.session_id != previous and state.status == "running"
+    await until(lambda: airspace.markers, 90, "traffic of the fresh replay")
+    assert client.sky_pill.text == "REPLAY RUNNING"

@@ -63,6 +63,24 @@ def _per_seed(node: Any, key: str) -> list:
     return value.get("per_seed", []) if isinstance(value, dict) else value if isinstance(value, list) else []
 
 
+def _per_class(node: Any, key: str) -> list:
+    """Per-seed ``{class: value}`` dicts of ``node[key]`` (an E2 per-class metric).
+
+    An export keeps one aggregate per class, ``{"1": {"mean": ..., "per_seed": [...]}, ...}``.
+    Exports written before the harness kept that schema keep the list of
+    per-seed dicts itself; a class a seed's test split did not hold is absent
+    there and ``None`` in a current export.
+    """
+    value = node.get(key, []) if isinstance(node, dict) else []
+    if not isinstance(value, dict):
+        return value if isinstance(value, list) else []
+    if "per_seed" in value:
+        return value["per_seed"]
+    length = max((len(series.get("per_seed", [])) for series in value.values() if isinstance(series, dict)), default=0)
+    return [{tag: series["per_seed"][index] for tag, series in value.items()
+             if isinstance(series, dict) and index < len(series.get("per_seed", []))} for index in range(length)]
+
+
 def _pct(value: float) -> str:
     return f"{value:.0%}" if math.isfinite(value) else "n/a"
 
@@ -117,16 +135,16 @@ def e2_family_recall(experiments: dict) -> go.Figure:
     for key, label, colour in (("xgboost", "XGBoost", layout.THEME["accent"]),
                                ("lstm_classifier", "LSTM classifier", layout.THEME["high"])):
         node = e2.get(key, {})
-        recalls = _per_seed(node, "per_class_recall")
-        supports = _per_seed(node, "per_class_support")
+        recalls = _per_class(node, "per_class_recall")
+        supports = _per_class(node, "per_class_support")
         values = []
         for class_id, _ in families:
             recall_sum = support_sum = 0.0
+            tag = str(class_id)
             for index, per_class in enumerate(recalls):
-                tag = str(class_id)
-                if not isinstance(per_class, dict) or tag not in per_class or index >= len(supports):
-                    continue
-                support = float(supports[index].get(tag, 0.0)) if isinstance(supports[index], dict) else 0.0
+                if not isinstance(per_class, dict) or per_class.get(tag) is None or index >= len(supports):
+                    continue  # the seed's test split holds no window of this family
+                support = float(supports[index].get(tag) or 0.0) if isinstance(supports[index], dict) else 0.0
                 recall_sum += float(per_class[tag]) * support
                 support_sum += support
             values.append(recall_sum / support_sum if support_sum else float("nan"))

@@ -43,5 +43,7 @@ matplotlib==3.11.2        # required alongside SHAP: without it SHAP installs a
 
 # ---- Testing and measurement ---------------------------------------------------
 pytest==9.2.0
+pytest-asyncio==1.5.0      # asyncio_mode = auto: async tests and NiceGUI's simulated user
 httpx2==2.16.2            # HTTP client behind the API TestClient
 psutil==7.2.2             # RAM and CPU utilisation for experiment E8
+PyYAML==6.0.4             # the test suite parses docker-compose.yml

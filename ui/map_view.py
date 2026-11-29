@@ -499,7 +499,9 @@ def replay_controls(state: layout.ConsoleState, api: layout.ApiClient, on_reset)
     start.on("click", do_start)
     pause.on("click", do_pause)
     reset.on("click", do_reset)
-    speed.on("value-change", lambda e: do_speed(e.value))
+    # the value-change API, not a generic `.on("value-change")`: NiceGUI has no such native
+    # event, and a listener registered that way never fires in a browser
+    speed.on_value_change(lambda e: do_speed(e.value))
 
     def paint(_: str) -> None:
         running, paused = state.status == "running", state.status == "paused"
@@ -537,7 +539,7 @@ def attack_injector(state: layout.ConsoleState, api: layout.ApiClient) -> None:
         hint = ui.label("").classes("text-[10px] text-[#8b9bb4]")
         fire = ui.button("Inject attack", icon="podcasts").props("dense unelevated color=red").classes("w-full q-mt-xs")
 
-    family.on("value-change", lambda e: description.set_text(INJECTABLE_DESCRIPTIONS.get(e.value, "")))
+    family.on_value_change(lambda e: description.set_text(INJECTABLE_DESCRIPTIONS.get(e.value, "")))
     description.set_text(INJECTABLE_DESCRIPTIONS[family.value])
 
     def _messages(victim: str) -> int:

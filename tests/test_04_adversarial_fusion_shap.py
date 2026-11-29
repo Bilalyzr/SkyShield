@@ -1,73 +1,26 @@
-"""Phase 3: adversarial lab, fusion, explainability and the E1-E9 harness.
+"""Layer 4 - adversarial lab, fusion and explainability.
 
-The module fixture builds one small dataset (sample seed 7, two attacks per
-family) and quick detectors; every test runs against it. The end-to-end test
-runs the real harness with reduced training budgets and verifies the exported
-artifact covers every metric the PRD requires.
+Covers F7 (adversarial lab), F8 (fusion and calibration) and F9's
+explainability half. The session fixture builds one small dataset (seed 7, two
+attacks per family) with quick detectors; every test runs against it.
 """
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
+import math
 import numpy as np
-import pandas as pd
 import pytest
+from ml_pipeline.models import sequence_model
+from ml_pipeline import adversarial_lab, config, explainability, features, fusion as fusion_module
 
-from ml_pipeline import adversarial_lab, config, explainability, features, fusion as fusion_module, physics
-from ml_pipeline.models import baselines, sequence_model
-from scripts import run_experiments as rx
+
+# ---------------------------------------------------------------------------
+# Adversarial lab: evasion
+# ---------------------------------------------------------------------------
+
 
 SEED = 7
 FAMILY_LABELS = {family.value: int(config.TrackLabel[family.name]) for family in config.AttackType}
-
-
-# ---------------------------------------------------------------------------
-# Shared fixture
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def phase3(tmp_path_factory):
-    context = rx.build_context(SEED, rx.RunSettings(flights_per_cell=1, days=3, attacks_per_family=2))
-
-    train_features = pd.DataFrame(context.scaled["train"], columns=list(features.WINDOW_FEATURES))
-    xgb = baselines.train_baseline(
-        baselines.XGBOOST, baselines.BINARY_TASK, train_features, context.binary["train"], seed=SEED
-    )
-    clf, _ = sequence_model.train_classifier(
-        context.sequences["train"], context.labels["train"], epochs=4, learning_rate=2e-3, seed=SEED
-    )
-
-    probability = {name: xgb.probabilities(context.scaled[name])[:, 1] for name in ("train", "val", "test")}
-    physics_risk = {
-        name: physics.assess_windows(dataset.tabular)["physics_risk"].to_numpy()
-        for name, dataset in context.datasets.items()
-    }
-    cross = {
-        name: fusion_module.cross_source_window_scores(dataset.tabular, context.consistency, context.window.window_size)
-        for name, dataset in context.datasets.items()
-    }
-    components = {
-        name: fusion_module.make_components(probability[name], physics_risk[name], cross[name])
-        for name in ("train", "val", "test")
-    }
-    fusion = fusion_module.FusionModel.fit(
-        components["train"], context.binary["train"], components["val"], context.binary["val"],
-        method=fusion_module.ISOTONIC, target_far=config.TARGET_FALSE_ALARM_RATE,
-    )
-
-    attacked_test = np.flatnonzero(context.binary["test"] == 1)
-    return {
-        "context": context,
-        "xgb": xgb,
-        "clf": clf,
-        "components": components,
-        "fusion": fusion,
-        "attacked_test": attacked_test,
-        "attacked_sequences": context.sequences["test"][context.binary["test"] == 1],
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +72,11 @@ def test_invalid_attack_arguments_are_rejected(phase3):
         adversarial_lab.fgsm(clf, attacked, 0.0, bounds)
     with pytest.raises(ValueError):
         adversarial_lab.pgd(clf, attacked, 0.1, bounds, steps=0)
+
+
+# ---------------------------------------------------------------------------
+# Poisoning, sanitization and adversarial training
+# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +155,10 @@ def test_adversarial_training_hardens_against_pgd(phase3):
 
 
 # ---------------------------------------------------------------------------
+# Fusion and calibration
+# ---------------------------------------------------------------------------
+
+
 # Fusion
 # ---------------------------------------------------------------------------
 
@@ -282,6 +244,11 @@ def test_threshold_at_far_admits_at_most_k_clean_scores():
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Explainability
+# ---------------------------------------------------------------------------
+
+
 def test_every_feature_has_a_human_readable_name():
     for name in (*features.WINDOW_FEATURES, *features.SEQUENCE_CHANNELS):
         rendered = explainability.human_name(name)
@@ -355,48 +322,37 @@ def test_attack_mechanic_agreement_is_bounded(phase3):
     assert empty["windows"] == 0
 
 
+
+
 # ---------------------------------------------------------------------------
-# End-to-end harness
+# Poisoning at every rate of the plan, and the drivers' provenance
 # ---------------------------------------------------------------------------
 
 
-def test_harness_exports_every_experiment(tmp_path):
-    settings = rx.RunSettings(
-        seeds=(SEED,), flights_per_cell=1, days=3, attacks_per_family=2,
-        ae_epochs=2, clf_epochs=6, loso_trees=40, latency_updates=8,
-        output_dir=tmp_path, plots=True,
-    )
+@pytest.mark.parametrize("rate", config.POISON_RATES)
+def test_poisoning_at_each_rate_flips_exactly_the_requested_share(phase3, rate):
+    labels = phase3["context"].labels["train"]
+    attacked = int((labels > 0).sum())
+    expected = min(int(round(rate * len(labels))), attacked)
 
-    results = rx.run(settings)
+    poisoned, report = adversarial_lab.poison_labels(labels, rate, SEED)
 
-    metrics_path = tmp_path / rx.METRICS_FILE
-    assert metrics_path.is_file()
-    exported = json.loads(metrics_path.read_text(encoding="utf-8"))
-    assert exported["banner"] == config.SAFETY_BANNER
-    assert exported["seeds"] == [SEED]
-    assert set(exported["experiments"]) == {experiment.id for experiment in config.EXPERIMENTS.values()}
-
-    text = metrics_path.read_text(encoding="utf-8")
-    for experiment in config.EXPERIMENTS.values():
-        missing = [metric for metric in experiment.metrics if f'"{metric}"' not in text]
-        assert not missing, (experiment.id, missing)
-
-    for plot in (
-        "e1_baseline_comparison.png", "e2_confusion_matrix.png", "e3_evasion_curves.png",
-        "e5_adversarial_training.png", "e6_generalization.png", "e7_poisoning.png", "e8_latency.png",
-    ):
-        assert (tmp_path / plot).stat().st_size > 10_000, plot
-
-    latency = results["experiments"]["E8"]["per_update_latency_ms"]["mean"]
-    assert 0 < latency < config.MAX_PER_UPDATE_LATENCY_S * 1000.0
-
-    # the aggregated shape carries mean/std/per_seed for numeric leaves
-    recall = results["experiments"]["E1"]["xgboost"]["detection_rate"]
-    assert set(recall) == {"mean", "std", "per_seed"} and len(recall["per_seed"]) == 1
+    assert report.flipped == expected and report.actual_rate == pytest.approx(expected / len(labels))
+    changed = np.flatnonzero(poisoned != labels)
+    assert len(changed) == expected and (labels[changed] > 0).all() and (poisoned[changed] == 0).all()
 
 
-def test_artifacts_directory_is_part_of_the_layout(tmp_path):
-    layout = config.DataLayout.under(tmp_path)
-    assert layout.artifacts == tmp_path / "artifacts"
-    layout.create()
-    assert layout.artifacts.is_dir()
+def test_top_shap_drivers_name_the_models_own_features_and_are_finite(phase3):
+    context, xgb = phase3["context"], phase3["xgb"]
+    rows = context.datasets["test"].tabular.iloc[phase3["attacked_test"]]
+
+    explanations = explainability.explain_tabular(xgb, rows)
+
+    assert len(explanations) == len(rows) > 0
+    for drivers in explanations:
+        assert 1 <= len(drivers) <= explainability.TOP_K
+        assert any(driver["value"] != 0.0 for driver in drivers)  # something drove this window's score
+        for driver in drivers:
+            assert driver["feature"] in xgb.feature_names
+            assert driver["description"] and driver["description"] != driver["feature"]  # in operator language
+            assert math.isfinite(driver["value"])

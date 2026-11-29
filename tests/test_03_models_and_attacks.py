@@ -1,25 +1,28 @@
-"""Phase 2: attack simulator, tabular and sequence detectors, GNSS module.
+"""Layer 3 - attack simulator, ML and deep detectors, and the GNSS module.
 
-The module-scoped fixture builds one deterministic dataset — sample generator,
-two attacks per family (seed 7), ingestion, in-domain split, windows, scaler —
-and every test trains against it. All assertion thresholds are calibrated on
-these fixed numbers, so they are stable rather than lenient by accident.
+Covers F6 (attack simulator), F3 (ML and deep models) and F5 (GNSS and
+cross-source). The session fixtures build one deterministic dataset (two
+attacks per family, seed 7) and train every detector once; all assertion
+thresholds are calibrated on these fixed numbers, so they are stable rather
+than lenient by accident.
 """
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
-import joblib
 import numpy as np
 import pandas as pd
 import pytest
 import torch
+import joblib
 from sklearn.metrics import f1_score, roc_auc_score
-
-from ml_pipeline import attack_simulator, config, features, geo, gnss_module, ingestion, physics, splits
 from ml_pipeline.models import baselines, sequence_model
-from scripts import generate_sample_data as generator
+from ml_pipeline import attack_simulator, config, features, geo, gnss_module, physics
+
+
+# ---------------------------------------------------------------------------
+# Attack simulator: the four families
+# ---------------------------------------------------------------------------
+
 
 ATTACK_SEED = 7
 ATTACKS_PER_FAMILY = 2
@@ -29,87 +32,6 @@ CLASSIFIER_EPOCHS = 20
 SEED = 7
 SPLIT_NAMES = [split.value for split in config.Split]
 ATTACK_ROWS_PER_FAMILY = 120 * ATTACKS_PER_FAMILY
-
-
-# ---------------------------------------------------------------------------
-# Shared dataset
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def phase2(tmp_path_factory):
-    root = tmp_path_factory.mktemp("phase2")
-    sample = generator.generate(generator.GeneratorConfig(flights_per_cell=1, days=3))
-    clean_frame = ingestion.ingest(sample.adsb).frame  # pre-attack reference for geometry comparisons
-
-    settings = attack_simulator.AttackSettings(
-        seed=ATTACK_SEED, attacks_per_family=ATTACKS_PER_FAMILY, min_track_messages=280
-    )
-    attacks = attack_simulator.simulate(clean_frame, settings)
-    result = ingestion.ingest(attacks.frame)
-
-    clean_path = root / "adsb_attacked.parquet"
-    ingestion.write_parquet(result.frame, clean_path)
-    split_dir = root / "splits"
-    split_manifest = splits.write_splits(result.frame, split_dir, config.SplitStrategy.FLIGHT)
-    parts = splits.load_splits(split_dir)
-
-    window = features.WindowConfig()
-    datasets = {name: features.build_windows(parts[name], window) for name in SPLIT_NAMES}
-    scaler = features.FeatureScaler.fit(datasets["train"])
-    scaled_tabular = {name: scaler.transform_tabular(datasets[name].tabular) for name in SPLIT_NAMES}
-    scaled_sequences = {name: scaler.transform_sequence(datasets[name].sequences) for name in SPLIT_NAMES}
-
-    gnss = gnss_module.simulate_spoofing(sample.gnss)
-    loso = gnss_module.train_spoofing_detector(gnss.frame, seed=SEED, n_estimators=LOSO_TREES)
-    consistency = gnss_module.cross_source_consistency(result.frame, gnss.frame)
-
-    return SimpleNamespace(
-        root=root,
-        sample=sample,
-        settings=settings,
-        attacks=attacks,
-        clean_frame=clean_frame,
-        result=result,
-        frame=result.frame,
-        split_manifest=split_manifest,
-        datasets=datasets,
-        scaler=scaler,
-        scaled_tabular=scaled_tabular,
-        scaled_sequences=scaled_sequences,
-        gnss=gnss,
-        loso=loso,
-        consistency=consistency,
-    )
-
-
-@pytest.fixture(scope="module")
-def sequence_detectors(phase2):
-    """Train both sequence detectors once for the whole module."""
-    train_labels = phase2.datasets["train"].tabular["label"].to_numpy()
-    autoencoder, ae_history = sequence_model.train_autoencoder(
-        phase2.scaled_sequences["train"][train_labels == 0], epochs=AE_EPOCHS, seed=SEED
-    )
-    classifier, clf_history = sequence_model.train_classifier(
-        phase2.scaled_sequences["train"], train_labels, epochs=CLASSIFIER_EPOCHS, learning_rate=2e-3, seed=SEED
-    )
-    return SimpleNamespace(
-        autoencoder=autoencoder, ae_history=ae_history, classifier=classifier, clf_history=clf_history
-    )
-
-
-def heldout(phase2) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
-    """The combined validation and test windows: training never sees them."""
-    tabular = pd.concat([phase2.datasets["val"].tabular, phase2.datasets["test"].tabular], ignore_index=True)
-    tabular_features = np.concatenate([phase2.scaled_tabular["val"], phase2.scaled_tabular["test"]])
-    sequences = np.concatenate([phase2.scaled_sequences["val"], phase2.scaled_sequences["test"]])
-    return tabular, tabular_features, sequences
-
-
-# ---------------------------------------------------------------------------
-# Attack simulator
-# ---------------------------------------------------------------------------
-
 
 def test_attack_type_column_is_part_of_the_contract():
     assert config.ATTACK_TYPE_COLUMN == "attack_type"
@@ -321,8 +243,16 @@ def test_ghost_track_breaks_no_rule(phase2):
 
 
 # ---------------------------------------------------------------------------
-# Tabular baselines
+# Tabular detectors
 # ---------------------------------------------------------------------------
+
+
+def heldout(phase2) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
+    """The combined validation and test windows: training never sees them."""
+    tabular = pd.concat([phase2.datasets["val"].tabular, phase2.datasets["test"].tabular], ignore_index=True)
+    tabular_features = np.concatenate([phase2.scaled_tabular["val"], phase2.scaled_tabular["test"]])
+    sequences = np.concatenate([phase2.scaled_sequences["val"], phase2.scaled_sequences["test"]])
+    return tabular, tabular_features, sequences
 
 
 def test_binary_baselines_reach_smoke_level_and_print_e1(phase2):
@@ -396,7 +326,7 @@ def test_baselines_round_trip_through_joblib(phase2, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Sequence models
+# Sequence detectors
 # ---------------------------------------------------------------------------
 
 
@@ -484,7 +414,7 @@ def test_autoencoder_checkpoint_round_trip(phase2, sequence_detectors, tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# GNSS module
+# GNSS spoofing and cross-source consistency
 # ---------------------------------------------------------------------------
 
 
@@ -601,3 +531,49 @@ def test_persisted_models_reload_and_serve(phase2, tmp_path):
     assert reloaded_ae.cfg.channels == len(features.SEQUENCE_CHANNELS)
     detector = gnss_module.GnssSpoofingDetector.load(gnss_path)
     assert detector.meta["scenarios"] == phase2.loso.aggregate["total_folds"]
+
+# ---------------------------------------------------------------------------
+# Recorded batteries: a detector trained on one scores another
+# ---------------------------------------------------------------------------
+
+
+def test_a_detector_trained_on_one_battery_scores_another(sample):
+    first = gnss_module.simulate_spoofing(sample[0].gnss, gnss_module.SpoofingSettings(seed=config.DEFAULT_SEED)).frame
+    second = gnss_module.simulate_spoofing(sample[0].gnss, gnss_module.SpoofingSettings(seed=config.DEFAULT_SEED + 1)).frame
+    loso = gnss_module.train_spoofing_detector(first, seed=config.DEFAULT_SEED, n_estimators=25)
+
+    cross = loso.detector.evaluate(second)
+
+    assert set(cross) >= {"roc_auc", "pr_auc", "recall", "false_alarm_rate", "precision", "f1", "threshold", "records"}
+    assert cross["records"] == len(second) and cross["spoofed_records"] == int(second["is_spoofed"].sum())
+    assert cross["threshold"] == loso.detector.threshold
+    assert 0.0 <= cross["roc_auc"] <= 1.0 and 0.0 <= cross["false_alarm_rate"] <= 1.0
+    with pytest.raises(ValueError, match="is_spoofed"):
+        loso.detector.evaluate(second.drop(columns="is_spoofed"))
+
+
+
+
+# ---------------------------------------------------------------------------
+# Every detector scores within its valid range
+# ---------------------------------------------------------------------------
+
+
+def test_every_detector_scores_within_its_valid_range(phase2, sequence_detectors):
+    windows = len(phase2.datasets["test"].tabular)
+    binary = baselines.binary_targets(phase2.datasets["train"].tabular["label"])
+    for kind in (baselines.RANDOM_FOREST, baselines.XGBOOST):
+        model = baselines.train_baseline(kind, baselines.BINARY_TASK, phase2.scaled_tabular["train"], binary, seed=SEED)
+        probability = model.probabilities(phase2.scaled_tabular["test"])
+        assert probability.shape == (windows, 2)
+        assert np.isfinite(probability).all() and (probability >= 0.0).all() and (probability <= 1.0).all()
+        assert np.allclose(probability.sum(axis=1), 1.0)
+
+    families = sequence_model.classifier_probabilities(sequence_detectors.classifier, phase2.scaled_sequences["test"])
+    assert families.shape == (windows, len(config.TrackLabel))
+    assert np.isfinite(families).all() and (families >= 0.0).all() and (families <= 1.0).all()
+    assert np.allclose(families.sum(axis=1), 1.0)
+
+    errors = sequence_model.autoencoder_errors(sequence_detectors.autoencoder, phase2.scaled_sequences["test"])
+    assert errors.shape == (windows,)
+    assert np.isfinite(errors).all() and (errors >= 0.0).all()  # reconstruction errors: never negative

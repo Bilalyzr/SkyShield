@@ -126,12 +126,15 @@ def multiclass_metrics(y_true: np.ndarray, y_predicted: np.ndarray, probability:
         raise ValueError("probability must have one column per class")
 
     present = [index for index, class_ in enumerate(classes) if (y_true == class_).any()]
+    # Every class, always: one the split does not hold has an undefined recall (NaN) and
+    # no support. The per-seed dicts thereby share one schema, whatever each split holds,
+    # and aggregate into one entry per class across the seeds.
     per_class_recall = {
         str(class_): float(recall_score(y_true == class_, y_predicted == class_, zero_division=0))
+        if (y_true == class_).any() else float("nan")
         for class_ in classes
-        if (y_true == class_).any()
     }
-    support = {str(class_): int((y_true == class_).sum()) for class_ in classes if (y_true == class_).any()}
+    support = {str(class_): int((y_true == class_).sum()) for class_ in classes}
     matrix = confusion_matrix(y_true, y_predicted, labels=classes)
 
     if len(present) > 1:

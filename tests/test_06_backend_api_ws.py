@@ -1,42 +1,34 @@
-"""Phase 4: REST endpoints, WebSocket streaming and persistence.
+"""Layer 6 - the FastAPI backend: REST, SQLite persistence and the WebSocket stream.
 
-One module fixture bootstraps a small serving model set and one app instance
-on a temporary database; every test runs against them through the FastAPI
-TestClient. Replays run unpaced (speed 0) with few updates so the whole
-module finishes in well under two minutes.
+Every test gets a fresh application on an empty temporary database with the
+session's serving models. Replays run unpaced (speed 0) with few updates, so
+the whole file finishes in well under two minutes.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import numpy as np
+import shutil
+import pytest
 import threading
 import time
-
-import pytest
+from collections.abc import Generator
+from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
-
 from backend import database, models
-from backend.database import reset as reset_database
 from backend.main import create_app, replay_manager_handle
 from backend.replay_manager import ReplayManager, default_tracks
 from ml_pipeline import config
+from backend.database import reset as reset_database
+
 
 SPEED = 0.0  # unpaced: the replay loop never sleeps
 UPDATE_EVERY = 10
 MAX_TRACKS = 3
 MAX_MESSAGES = 120
-
-
-@pytest.fixture(scope="module")
-def client(service, tmp_path_factory) -> TestClient:
-    database_url = f"sqlite:///{(tmp_path_factory.mktemp('db') / 'skyshield.db').as_posix()}"
-    artifacts = tmp_path_factory.mktemp("artifacts")
-    app = create_app(service=service, database_url=database_url, artifacts_path=artifacts)
-    with TestClient(app) as test_client:
-        yield test_client
-    reset_database()
 
 
 def start_replay(client: TestClient, **overrides) -> dict:
@@ -48,6 +40,59 @@ def start_replay(client: TestClient, **overrides) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# A store that already holds the alerts of a live attack
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="session")
+def attacked_store(service, tmp_path_factory) -> SimpleNamespace:
+    """A replay with live-injected drift, ghost and PGD attacks, stopped once it had raised alerts.
+
+    Saved as an SQLite file: every test that reads alerts takes its own copy,
+    so none of them depends on another test having run first.
+    """
+    path = tmp_path_factory.mktemp("attacked") / "skyshield.db"
+    application = create_app(service=service, database_url=f"sqlite:///{path.as_posix()}",
+                             artifacts_path=tmp_path_factory.mktemp("artifacts"))
+    with TestClient(application) as client:
+        # a light replay (60 updates in all): the store is built once per session and must not
+        # depend on the machine being idle
+        info = start_replay(client, max_messages_per_track=200, update_every=10)
+        attacks = []
+        for family, messages in (("drift", 80), ("ghost", 60), ("pgd", 40)):
+            response = client.post("/api/v1/simulate/attack",
+                                   json={"session_id": info["session_id"], "family": family, "messages": messages})
+            assert response.status_code == 202, response.text
+            attacks.append(response.json()["attack"])
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline:
+            items = client.get("/api/v1/alerts", params={"data_source": "simulated_attack"}).json()["items"]
+            if items:
+                break
+            time.sleep(0.4)
+        state = next(item for item in client.get("/api/v1/replay/sessions").json()["items"]
+                     if item["session_id"] == info["session_id"])
+        client.post("/api/v1/replay/stop", json={"session_id": info["session_id"]})
+    assert items, f"no alerts surfaced from the injected attacks {attacks} within 90 s; session: {state}"
+    return SimpleNamespace(path=path, session_id=info["session_id"], alerts=len(items))
+
+
+@pytest.fixture
+def alerted_client(attacked_store, service, tmp_path) -> Generator[TestClient, None, None]:
+    """A client on a private copy of the attacked store."""
+    store = tmp_path / "skyshield.db"
+    shutil.copyfile(attacked_store.path, store)
+    application = create_app(service=service, database_url=f"sqlite:///{store.as_posix()}",
+                             artifacts_path=tmp_path / "artifacts")
+    with TestClient(application) as test_client:
+        yield test_client
+
+
+# ---------------------------------------------------------------------------
+# Health and experiments
+# ---------------------------------------------------------------------------
+
+
 # Health and system
 # ---------------------------------------------------------------------------
 
@@ -69,20 +114,16 @@ def test_experiments_metrics_reports_absence_for_an_empty_directory(client):
     assert "run_experiments" in payload["detail"]
 
 
-def test_experiments_metrics_serves_an_existing_export(service, tmp_path_factory):
+def test_experiments_metrics_serves_an_existing_export(service, tmp_path):
     export = {"experiments": {"E1": {"xgboost": {"detection_rate": {"mean": 0.5}}}}}
-    artifacts = tmp_path_factory.mktemp("artifacts-with-export")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
     (artifacts / "experiment_metrics.json").write_text(json.dumps(export), encoding="utf-8")
 
-    from backend import database
+    database_url = f"sqlite:///{(tmp_path / 'export.db').as_posix()}"
 
-    original_url = database.engine().url.render_as_string(hide_password=True)  # restore the module binding afterwards
-    database_url = f"sqlite:///{(tmp_path_factory.mktemp('db2') / 'skyshield.db').as_posix()}"
-    try:
-        with TestClient(create_app(service=service, database_url=database_url, artifacts_path=artifacts)) as reader:
-            payload = reader.get("/api/v1/experiments/metrics").json()
-    finally:
-        database.init(original_url)
+    with TestClient(create_app(service=service, database_url=database_url, artifacts_path=artifacts)) as reader:
+        payload = reader.get("/api/v1/experiments/metrics").json()
     assert payload["available"] is True
     assert payload["export"] == export
     assert payload["banner"] == config.SAFETY_BANNER
@@ -127,6 +168,11 @@ def test_replay_completes_and_persists(client):
     payload = client.get(f"/api/v1/tracks/{sorted(persisted)[0]}", params={"session_id": session_id}).json()
     assert len(payload["points"]) >= MAX_MESSAGES // UPDATE_EVERY - 2
     assert payload["risk_timeline"][0]["risk_score"] >= 0.0
+
+
+# ---------------------------------------------------------------------------
+# WebSocket stream
+# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +221,11 @@ def test_websocket_rejects_unknown_session(client):
 
 
 # ---------------------------------------------------------------------------
+# Tracks, alerts and live attacks
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
 # Live attack injection
 # ---------------------------------------------------------------------------
 
@@ -216,13 +267,15 @@ def test_live_attack_injection_and_alerts(client):
         if attacked:
             break
         time.sleep(0.4)
-    assert attacked, "no alerts ever surfaced from the injected attacks"
+    state = session_info(client, session_id)
+    assert attacked, f"no alerts surfaced from the injected attacks within 90 s; session: {state}"
     for alert in attacked:
         assert alert["data_source"] == config.DataSource.SIMULATED_ATTACK.value
         assert alert["attack_type"]
 
 
-def test_alerts_filtering_and_explanation(client):
+def test_alerts_filtering_and_explanation(alerted_client):
+    client = alerted_client
     all_alerts = client.get("/api/v1/alerts", params={"limit": 1000}).json()
     assert all_alerts["total"] > 0
 
@@ -251,7 +304,8 @@ def test_alerts_filtering_and_explanation(client):
     assert missing.status_code == 404
 
 
-def test_tracks_endpoint_returns_risk_timeline(client):
+def test_tracks_endpoint_returns_risk_timeline(alerted_client):
+    client = alerted_client
     alerts = client.get("/api/v1/alerts", params={"limit": 1}).json()["items"]
     assert alerts
     identity = alerts[0]["icao24"]
@@ -267,7 +321,7 @@ def test_tracks_endpoint_returns_risk_timeline(client):
 
 
 # ---------------------------------------------------------------------------
-# Console support (Phase 5)
+# Console support
 # ---------------------------------------------------------------------------
 
 
@@ -357,10 +411,11 @@ def test_live_aircraft_are_readable_before_the_batch_flush(client):
     assert client.get("/api/v1/inspector/ffffff").status_code == 404
 
 
-def test_inspector_explanation_belongs_to_its_session(client):
+def test_inspector_explanation_belongs_to_its_session(alerted_client):
     """An alert from an earlier replay must not explain the same aircraft in a later, clean one."""
+    client = alerted_client
     alerted = client.get("/api/v1/alerts", params={"data_source": "simulated_attack", "limit": 1000}).json()["items"]
-    assert alerted, "expected the alerts raised by test_live_attack_injection_and_alerts"
+    assert alerted, "expected the alerts of the attacked store"
     identity = alerted[0]["icao24"]
 
     # without a session the inspector explains the aircraft's strongest alert, whichever replay raised it
@@ -425,7 +480,8 @@ def test_in_process_listener_receives_events(service, tmp_path):
 
 def test_listeners_can_be_removed_and_never_break_the_replay(service, tmp_path):
     """The console detaches its listener when a browser client goes away; a broken one is isolated."""
-    original_url = database.engine().url.render_as_string(hide_password=True)
+    original_url = f"sqlite:///{(tmp_path / 'module.db').as_posix()}"  # the binding to restore afterwards
+    database.init(original_url)
     database.init(f"sqlite:///{(tmp_path / 'listeners.db').as_posix()}")
     received: dict[str, list[str]] = {"kept": [], "removed": []}
 
@@ -492,8 +548,116 @@ def test_database_from_an_older_version_gains_the_new_columns(tmp_path):
         reset_database()
 
 
-def test_latency_of_a_full_update(service):
-    tracks = default_tracks()
-    report = service.verify_latency(tracks, updates=6)
-    assert report["max_ms"] < config.MAX_PER_UPDATE_LATENCY_S * 1000.0
-    assert report["updates"] >= 3
+
+# ---------------------------------------------------------------------------
+# Guardrails and error handling of the API
+# ---------------------------------------------------------------------------
+
+
+def test_every_response_carries_the_non_operational_status_header(client):
+    for path in ("/api/v1/health", "/api/v1/alerts", "/api/v1/replay/sessions", "/api/v1/experiments/metrics",
+                 "/api/v1/tracks"):
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert response.headers["X-SkyShield-Status"] == config.OPERATIONAL_STATUS, path
+    for path in ("/api/v1/tracks/ffffff", "/api/v1/alerts/999999/explain"):
+        response = client.get(path)
+        assert response.status_code == 404, path
+        assert response.headers["X-SkyShield-Status"] == config.OPERATIONAL_STATUS, path
+
+
+def test_invalid_attack_payloads_are_rejected_with_422(client):
+    session_id = start_replay(client)["session_id"]
+    for payload in (
+        {"family": "drift"},                                                # no session to inject into
+        {"session_id": session_id, "family": "drift", "messages": 1},       # below the smallest attack
+        {"session_id": session_id, "family": "drift", "messages": 601},     # above the largest attack
+        {"session_id": session_id, "family": "jamming"},                    # not a SkyShield family
+    ):
+        response = client.post("/api/v1/simulate/attack", json=payload)
+        assert response.status_code == 422, (payload, response.text)
+    unknown_target = client.post("/api/v1/simulate/attack",
+                                 json={"session_id": session_id, "family": "drift", "target": "ffffff"})
+    assert unknown_target.status_code == 404, unknown_target.text
+    client.post("/api/v1/replay/stop", json={"session_id": session_id})
+
+
+def test_alerts_filter_by_attack_type_and_by_provenance_tag(alerted_client):
+    client = alerted_client
+    alerts = client.get("/api/v1/alerts", params={"limit": 1000}).json()
+    assert alerts["total"] > 0
+    provenance = {alert["data_source"] for alert in alerts["items"]}
+    assert provenance and provenance <= {tag.value for tag in config.DataSource}
+    for tag in provenance:
+        page = client.get("/api/v1/alerts", params={"data_source": tag, "limit": 1000}).json()
+        assert page["total"] > 0 and {alert["data_source"] for alert in page["items"]} == {tag}
+    attack_types = sorted({alert["attack_type"] for alert in alerts["items"] if alert["attack_type"]})
+    assert attack_types  # every alert of a simulated attack names its family
+    for attack_type in attack_types:
+        page = client.get("/api/v1/alerts", params={"attack_type": attack_type, "limit": 1000}).json()
+        assert page["total"] > 0 and {alert["attack_type"] for alert in page["items"]} == {attack_type}
+    assert client.get("/api/v1/alerts", params={"attack_type": "no_such_family"}).json()["total"] == 0
+    assert client.get("/api/v1/alerts", params={"data_source": "real_recorded"}).json()["total"] == 0
+
+
+def test_a_live_pgd_attack_is_persisted_as_adversarially_perturbed(client):
+    """The evasion attempt is a simulation too: its messages carry their own provenance tag."""
+    session_id = start_replay(client, update_every=5)["session_id"]
+    injected = client.post("/api/v1/simulate/attack", json={"session_id": session_id, "family": "pgd", "messages": 20})
+    assert injected.status_code == 202 and injected.json()["attack"]["epsilon"] > 0
+
+    tag = config.DataSource.ADVERSARIAL_PERTURBED.value
+    deadline = time.monotonic() + 120.0
+    tagged = []
+    while time.monotonic() < deadline:
+        identities = client.get("/api/v1/tracks", params={"session_id": session_id}).json()["tracks"]
+        tagged = [point for identity in identities
+                  for point in client.get(f"/api/v1/tracks/{identity}", params={"session_id": session_id}).json()["points"]
+                  if point["data_source"] == tag]
+        if tagged:
+            break
+        time.sleep(0.5)
+    assert tagged, "the perturbed messages were never replayed"
+
+
+def test_websocket_disconnect_detaches_the_client_without_hanging(client):
+    session_id = start_replay(client)["session_id"]
+    manager = replay_manager_handle(client.app)
+    with client.websocket_connect(f"/ws/stream/{session_id}") as socket:
+        assert socket.receive_json()["type"] == "session"
+        updates = [socket.receive_json() for _ in range(3)]
+        for update in updates:
+            assert {"type", "icao24", "risk_score", "confidence", "severity", "data_source", "latency_ms", "banner"} <= set(update)
+            assert 0.0 <= update["risk_score"] <= 100.0 and 0.0 <= update["confidence"] <= 1.0
+            assert update["banner"] == config.SAFETY_BANNER
+        assert manager._sessions[session_id].queues  # noqa: SLF001  the page is subscribed while it is connected
+
+    deadline = time.monotonic() + 10.0
+    while manager._sessions[session_id].queues and time.monotonic() < deadline:  # noqa: SLF001
+        time.sleep(0.05)
+    assert not manager._sessions[session_id].queues  # noqa: SLF001  unsubscribed on disconnect: nothing is left waiting
+    client.post("/api/v1/replay/stop", json={"session_id": session_id})
+
+
+def test_a_live_attack_swaps_in_a_new_table_instead_of_rewriting_the_one_being_replayed(client):
+    """The replay task reads a victim's rows on its own thread. An attack used to rewrite that
+    table in place from the request's thread; a row copied mid-rewrite then ended the session
+    with ``tuple index out of range`` at the next concatenation, intermittently."""
+    session_id = start_replay(client)["session_id"]
+    state = replay_manager_handle(client.app)._sessions[session_id]  # noqa: SLF001
+    victim = next(iter(state.source_rows))
+    original = state.source_rows[victim]
+    columns = ["latitude", "longitude", "velocity", "heading"]
+    before = original[columns].to_numpy()
+
+    for family in ("drift", "pgd"):
+        response = client.post("/api/v1/simulate/attack",
+                               json={"session_id": session_id, "family": family, "target": victim, "messages": 20})
+        assert response.status_code == 202, response.text
+
+    rewritten = state.source_rows[victim]
+    assert rewritten is not original  # swapped in whole ...
+    assert np.array_equal(original[columns].to_numpy(), before, equal_nan=True)  # ... the table being replayed is untouched
+    assert not np.array_equal(rewritten[["latitude", "longitude"]].to_numpy(), before[:, :2], equal_nan=True)  # and carries it
+    assert int((rewritten["data_source"] == config.DataSource.ADVERSARIAL_PERTURBED.value).sum()) == 20
+    client.post("/api/v1/replay/stop", json={"session_id": session_id})

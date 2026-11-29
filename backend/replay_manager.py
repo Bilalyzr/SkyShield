@@ -346,7 +346,8 @@ class ReplayManager:
         except asyncio.CancelledError:
             self._flush(pending_points)
             raise
-        except Exception as error:  # keep the server alive; record the failure
+        except Exception as error:  # keep the server alive; record the failure, with its trace
+            _log.exception("replay session %s failed", state.session_id)
             await self._finish(state, "failed", pending_points, note=str(error))
 
     async def _process_update(self, state: _SessionState, identity: str, pending: list[models.TrackPoint]) -> None:
@@ -553,6 +554,9 @@ class ReplayManager:
         if span < 2:
             raise RuntimeError(f"aircraft {victim} has no future messages to drift")
         bearing, total = float(state.rng.uniform(0.0, 360.0)), float(state.rng.uniform(3000.0, 12000.0))
+        # Rewritten on a private copy and swapped in with one assignment: the replay task
+        # reads rows from this table on its own thread, and must never see a half-rewritten one.
+        frame = frame.copy()
         positions = np.arange(emitted, emitted + span)
         displacement = total * (np.arange(1, span + 1) / span) ** 1.5
         moved = [geo.destination_point(float(frame["latitude"].iat[i]), float(frame["longitude"].iat[i]), bearing, float(step))
@@ -561,6 +565,7 @@ class ReplayManager:
         frame.iloc[positions, frame.columns.get_loc("longitude")] = [point[1] for point in moved]
         frame.loc[frame.index[positions], "data_source"] = config.DataSource.SIMULATED_ATTACK.value
         frame.loc[frame.index[positions], "attack_type"] = "drift"
+        state.source_rows[victim] = frame
         state.attacks_injected += 1
         return {"family": "drift", "icao24": victim, "victim": victim, "messages": int(span), "total_drift_m": round(total, 1)}
 
@@ -629,11 +634,14 @@ class ReplayManager:
         vertical_shift = float(np.sign(direction[0, -1, vertical_channel])) * adversarial_lab.HARDENING_EPSILON * float(scale[vertical_channel])
         turn_shift = float(np.sign(direction[0, -1, turn_channel])) * adversarial_lab.HARDENING_EPSILON * float(scale[turn_channel])
 
+        # as for the drift: rewritten on a copy, then swapped in whole (see _inject_drift)
+        frame = frame.copy()
         frame.loc[frame.index[positions], "velocity"] = frame["velocity"].iloc[positions] + velocity_shift
         frame.loc[frame.index[positions], "vertical_rate"] = frame["vertical_rate"].iloc[positions] + vertical_shift
         frame.loc[frame.index[positions], "heading"] = (frame["heading"].iloc[positions] + turn_shift) % 360.0
         frame.loc[frame.index[positions], "data_source"] = config.DataSource.ADVERSARIAL_PERTURBED.value
         frame.loc[frame.index[positions], "attack_type"] = "pgd"
+        state.source_rows[victim] = frame
         state.attacks_injected += 1
         return {"family": "pgd", "icao24": victim, "victim": victim, "messages": int(span),
                 "epsilon": adversarial_lab.HARDENING_EPSILON,

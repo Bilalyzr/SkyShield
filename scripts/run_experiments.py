@@ -797,7 +797,12 @@ def make_plots(experiments: dict, directory: Path) -> list[Path]:
     axis.set_ylabel("recall under attack")
     axis.set_ylim(0, 1)
     axis.set_title("E3 - Adaptive adversary vs. the sequence detector")
-    axis.legend(fontsize=7)
+    if axis.get_legend_handles_labels()[0]:
+        axis.legend(fontsize=7)
+    else:  # E3 was skipped: the test split holds no attacked window to attack
+        skip = next((entry["skipped"] for entry in e3.values() if isinstance(entry, dict) and entry.get("skipped")), None)
+        axis.text(0.5, 0.5, f"E3 not evaluated\n{skip or 'no attacked windows in the test split'}", transform=axis.transAxes,
+                  ha="center", va="center", fontsize=8, color="#6a6a6a")
     fig.tight_layout()
     path = directory / "e3_evasion_curves.png"
     fig.savefig(path); plt.close(fig); written.append(path)

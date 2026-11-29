@@ -101,7 +101,7 @@ the checkout, so there is nothing to install besides the dependencies.
 │   ├── run_experiments.py       Multi-seed E1-E9 harness with artifact export
 │   ├── docker_entrypoint.py     Checks the container's mounts, then runs its command
 │   └── verify_console.py        Drives the console in a real Chromium (Playwright)
-├── tests/                pytest suite: test_config.py, test_phase1-6.py, test_api.py, test_ui.py
+├── tests/                Seven-layer pytest suite (test_01-07), its deployment contract (test_08), fixtures and builders
 ├── data/                 raw/, processed/, models/, artifacts/ and the alert store (never committed)
 ├── Dockerfile            Multi-stage image: FastAPI + NiceGUI in one process on port 8000
 ├── docker-compose.yml    One service; mounts ./data and a named volume for the database
@@ -490,6 +490,37 @@ It runs against whichever server answers `--url`, the container's included.
 `requirements-verify.txt` is `requirements.txt` plus Playwright; the pytest
 suite and the container image do not need it.
 
+## Test suite
+
+`tests/` is a seven-layer pytest suite. Each layer maps onto the PRD's
+requirements, and nothing in it writes into `data/`:
+
+| Layer | File                                | Verifies                                                                    |
+| ----- | ----------------------------------- | --------------------------------------------------------------------------- |
+| 1     | `test_01_data_and_splits.py`        | F1, the data contract and its guardrails: the generator's Parquet files, ingestion and deduplication, real-data import, and zero aircraft overlap across train, validation and test under every split strategy |
+| 2     | `test_02_features_and_physics.py`   | F2 and F4: finite window features, a scaler fitted on the training split only, kinematic limits that clean flight keeps and impossible motion breaks |
+| 3     | `test_03_models_and_attacks.py`     | F6, F3 and F5: the four attack families and their tags, every detector's training, checkpoints and score ranges, GNSS leave-one-scenario-out and cross-source consistency |
+| 4     | `test_04_adversarial_fusion_shap.py`| F7, F8 and F9's explanations: FGSM, PGD and temporal attacks inside their budgets, poisoning at 1, 5 and 10 %, sanitization, adversarial training, the calibrated 0-100 risk, SHAP drivers |
+| 5     | `test_05_experiments_e1_to_e9.py`   | F10 and RQ1-RQ5: two fast harness runs and their export, and the E8 latency gate |
+| 6     | `test_06_backend_api_ws.py`         | every REST route, the WebSocket stream, persistence, the 404 and 422 handling and the status header on every response |
+| 7     | `test_07_nicegui_ui.py`             | F9: the console's state and painters in-process, then the mounted page under NiceGUI's simulated user (the disclaimer on every tab, the three tabs, the replay controls, the Live Demo Attack Injector) |
+
+`tests/test_08_deployment.py` adds the contract of the helper script, the
+container files and the entry point.
+
+```bash
+python -m pytest                                        # everything, about six minutes
+python -m pytest tests/test_03_models_and_attacks.py -k gnss
+```
+
+`tests/conftest.py` builds one small world per session (a 15-flight sample,
+the detectors trained on it, a serving set, two fast experiment exports) and
+gives every test the same seeds and its own SQLite store. The data directory
+is redirected to a temporary folder before `ml_pipeline.config` is imported,
+and the session fails if anything was written into the repository's `data/`.
+The simulated-user tests start the real application object,
+`backend.main.app`, for the duration of each test.
+
 ## Quickstart
 
 Two roads to the same screen. You need either a 64-bit Python 3.11, 3.12 or
@@ -515,7 +546,7 @@ the first failure, passing its exit code on:
 | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `python scripts/run_all.py bootstrap`     | Generates the sample, ingests it and writes the splits, the window features and the serving models. About a minute; needs no external dataset. |
 | `python scripts/run_all.py serve`         | Serves the API and the console until Ctrl+C. `serve -- --reload` reloads on every edit.                           |
-| `python scripts/run_all.py test`          | The whole pytest suite, about five minutes. Whatever follows the command goes to pytest: `test -k ingestion -q`.   |
+| `python scripts/run_all.py test`          | The whole pytest suite, about six minutes. Whatever follows the command goes to pytest: `test -k gnss -q`. |
 | `python scripts/run_all.py experiments`   | E1-E9 over the five seeds, an hour or more, exported under `data/artifacts/`. Options go to the harness: `experiments --seeds 42`. |
 | `python scripts/run_all.py all`           | bootstrap, experiments, test, then serve.                                                                         |
 
@@ -599,8 +630,8 @@ Variables, from the shell or from a `.env` file next to `docker-compose.yml`:
 Port 8000 taken? `SKYSHIELD_PORT=8001 docker compose up --build`
 (PowerShell: `$env:SKYSHIELD_PORT = 8001` first).
 
-The suite inside the image skips one test, `docker compose config`, which
-needs the Docker CLI the image does not carry; the host run covers it.
+The suite needs no Docker: it reads the container files but never runs them.
+`docker compose config --quiet` stays a manual check.
 
 ## Running real data
 

@@ -247,7 +247,9 @@ def attack_mechanic_agreement(
     if len(explanations) != len(families):
         raise ValueError("explanations and families must be aligned")
     if not families:
-        return {"shap_attack_mechanic_agreement": float("nan"), "per_family": {}, "windows": 0}
+        # the same schema as a populated result: one entry per family, undefined (NaN)
+        return {"shap_attack_mechanic_agreement": float("nan"),
+                "per_family": {family.value: float("nan") for family in config.AttackType}, "windows": 0}
 
     hits = {"overall": 0, "per_family": {family.value: [0, 0] for family in config.AttackType}}
     for drivers, family in zip(explanations, families):

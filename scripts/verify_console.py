@@ -293,6 +293,10 @@ def main() -> int:
             page.locator(".q-menu .q-item:has-text('60×')").first.click()
             time.sleep(3)
             check(not any("failed" in toast.lower() for toast in collect(page)["toasts"]), "speed change accepted")
+            # no error is not enough: the select's value-change handler must reach the replay itself
+            speeds = page.evaluate("""async () => (await (await fetch('/api/v1/replay/sessions')).json())['items']
+                .filter(s => s.status === 'running').map(s => s.speed)""")
+            check(60.0 in speeds, f"the replay runs at the speed chosen in the console: {speeds}")
 
             print("\n[7] Reset")
             button(page, "Reset").click()
