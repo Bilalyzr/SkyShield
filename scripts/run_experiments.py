@@ -123,9 +123,12 @@ class SeedContext:
     binary: dict[str, np.ndarray]
     bounds: adversarial_lab.FeatureBounds
     scratch: Path
+    """Where this seed's split files were written; removed once the context is gone."""
     dataset_kind: str = "bootstrap"
     gnss_batteries: dict[str, pd.DataFrame] = field(default_factory=dict)
     """TEXBAT/OAKBAT tracking records by battery; empty without such extracts."""
+    scratch_owner: tempfile.TemporaryDirectory | None = None
+    """Kept for its finalizer: it deletes ``scratch`` when the context is collected."""
 
 
 def label_mapping(settings: RunSettings) -> dict[int, config.AttackType | None]:
@@ -206,9 +209,10 @@ def build_context(seed: int, settings: RunSettings, real: datasets.RealData | No
     gnss_frame = gnss_module.simulate_spoofing(gnss_clean, gnss_module.SpoofingSettings(seed=seed)).frame
     consistency = gnss_module.cross_source_consistency(frame, gnss_frame)
 
-    scratch = Path(tempfile.mkdtemp(prefix=f"skyshield-e{seed}-"))
+    # the split files live exactly as long as the context that was built from them
+    scratch = tempfile.TemporaryDirectory(prefix=f"skyshield-e{seed}-", ignore_cleanup_errors=True)
     window = features.WindowConfig(window_size=settings.window_size, stride=settings.stride)
-    parts = load_strategy_splits(frame, config.SplitStrategy.FLIGHT, seed, scratch)
+    parts = load_strategy_splits(frame, config.SplitStrategy.FLIGHT, seed, Path(scratch.name))
 
     datasets_by_split = {name: features.build_windows(part, window) for name, part in parts.items()}
     scaler = features.FeatureScaler.fit(datasets_by_split["train"])
@@ -220,8 +224,8 @@ def build_context(seed: int, settings: RunSettings, real: datasets.RealData | No
     return SeedContext(
         seed=seed, settings=settings, frame=frame, gnss_frame=gnss_frame, consistency=consistency,
         window=window, datasets=datasets_by_split, scaler=scaler, scaled=scaled, sequences=sequences,
-        labels=labels, binary=binary, bounds=bounds, scratch=scratch,
-        dataset_kind=kind, gnss_batteries=real.gnss,
+        labels=labels, binary=binary, bounds=bounds, scratch=Path(scratch.name),
+        dataset_kind=kind, gnss_batteries=real.gnss, scratch_owner=scratch,
     )
 
 

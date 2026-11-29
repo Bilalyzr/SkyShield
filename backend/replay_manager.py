@@ -344,7 +344,8 @@ class ReplayManager:
             else:
                 await self._finish(state, "stopped", pending_points)
         except asyncio.CancelledError:
-            self._flush(pending_points)
+            with state.write_lock:  # an API reader may be flushing the same buffer from its thread
+                self._flush(pending_points)
             raise
         except Exception as error:  # keep the server alive; record the failure, with its trace
             _log.exception("replay session %s failed", state.session_id)
@@ -425,7 +426,10 @@ class ReplayManager:
                 self._flush(pending)
 
     async def _finish(self, state: _SessionState, status: str, pending: list[models.TrackPoint], note: str | None = None) -> None:
-        self._flush(pending)
+        # under the write lock like every other flush: a reader flushing the same buffer
+        # at this moment would hand the same objects to a second session
+        with state.write_lock:
+            self._flush(pending)
         with database.session_scope() as session:
             row = session.query(models.ReplaySession).filter_by(session_id=state.session_id).one()
             row.status, row.stopped_utc = status, models.utc_now_iso()
@@ -450,6 +454,7 @@ class ReplayManager:
                     self._flush(state.pending_points)
 
     def _flush(self, pending: list[models.TrackPoint]) -> None:
+        """Write and clear ``pending``; callers hold the session's ``write_lock``."""
         if not pending:
             return
         with database.session_scope() as session:

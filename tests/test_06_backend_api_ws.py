@@ -661,3 +661,65 @@ def test_a_live_attack_swaps_in_a_new_table_instead_of_rewriting_the_one_being_r
     assert not np.array_equal(rewritten[["latitude", "longitude"]].to_numpy(), before[:, :2], equal_nan=True)  # and carries it
     assert int((rewritten["data_source"] == config.DataSource.ADVERSARIAL_PERTURBED.value).sum()) == 20
     client.post("/api/v1/replay/stop", json={"session_id": session_id})
+
+
+def test_every_flush_of_a_session_buffer_holds_its_write_lock(client, monkeypatch):
+    """The replay flushes a session's buffer in batches and readers flush it on demand. When a
+    session finished, its last flush ran without the write lock and could overlap a reader's:
+    both handed the same objects to two sessions (InvalidRequestError: already attached). Every
+    flush now holds the lock, so each buffered point is written exactly once."""
+    unguarded: list[str] = []
+    original = ReplayManager._flush
+
+    class OwnerLock:
+        """A lock that remembers its holder (a release build of Python cannot be asked)."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+            self.owner: int | None = None
+
+        def __enter__(self):
+            self._lock.acquire()
+            self.owner = threading.get_ident()
+
+        def __exit__(self, *_):
+            self.owner = None
+            self._lock.release()
+
+    def guarded(self, pending):
+        for state in self._sessions.values():
+            if state.pending_points is pending and state.write_lock.owner != threading.get_ident():
+                unguarded.append(state.session_id)
+        return original(self, pending)
+
+    monkeypatch.setattr(ReplayManager, "_flush", guarded)
+    session_id = start_replay(client)["session_id"]
+    manager = replay_manager_handle(client.app)
+    manager._sessions[session_id].write_lock = OwnerLock()  # noqa: SLF001  observed from here on
+    stop = threading.Event()
+    failures: list[BaseException] = []
+
+    def reader() -> None:
+        while not stop.is_set():
+            try:
+                manager.flush(session_id)
+            except BaseException as error:  # noqa: BLE001  recorded and asserted below
+                failures.append(error)
+                return
+            time.sleep(0.01)  # paced: a spinning reader would starve the replay of the lock
+
+    readers = [threading.Thread(target=reader) for _ in range(2)]
+    for thread in readers:
+        thread.start()
+    try:
+        assert wait_until_finished(client, session_id, timeout=180.0)["status"] == "completed"
+    finally:
+        stop.set()
+        for thread in readers:
+            thread.join(timeout=30.0)
+
+    assert not failures, failures
+    assert not unguarded, unguarded
+    with database.session_scope() as session:
+        written = session.query(models.TrackPoint).filter_by(session_id=session_id).count()
+    assert written == session_info(client, session_id)["updates_sent"]

@@ -9,6 +9,7 @@ sample and once on imported stand-in files.
 from __future__ import annotations
 
 import argparse
+import gc
 import math
 from collections.abc import Iterator
 
@@ -139,6 +140,18 @@ def test_the_research_questions_are_answered_by_their_experiments(export):
         for metric in experiment.metrics:
             entries = [entry for entry in aggregates(experiments[experiment.id], metric) if numeric(entry["per_seed"])]
             assert entries, (question, experiment.id, metric)
+
+
+def test_a_contexts_scratch_directory_lives_no_longer_than_the_context():
+    """Every harness run used to leave its per-seed split directory behind in the temp folder."""
+    context = rx.build_context(config.DEFAULT_SEED, rx.RunSettings(flights_per_cell=1, days=3, attacks_per_family=2))
+    scratch = context.scratch
+    assert scratch.is_dir() and list(scratch.rglob("*.parquet"))  # the splits are there while the context lives
+
+    del context
+    gc.collect()
+
+    assert not scratch.exists()
 
 
 def test_the_per_class_metrics_keep_one_schema_whatever_the_splits_hold(export):

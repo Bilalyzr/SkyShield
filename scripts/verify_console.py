@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -233,7 +234,15 @@ def main() -> int:
             time.sleep(0.5)
             card.locator(".q-select").nth(0).click()  # target
             time.sleep(0.5)
-            page.locator(".q-menu .q-item").first.click()
+            # The target with the most messages ahead: at 20x a listed aircraft can run out of
+            # messages between listing and clicking, and the injector then rightly refuses it.
+            labels = page.locator(".q-menu .q-item").all_inner_texts()
+
+            def messages_left(label: str) -> int:
+                match = re.search(r"(\d+) msgs left", label)
+                return int(match.group(1)) if match else -1
+
+            page.locator(".q-menu .q-item").nth(max(range(len(labels)), key=lambda index: messages_left(labels[index]))).click()
             time.sleep(0.5)
             button(page, "Inject attack").click()
             time.sleep(3)
