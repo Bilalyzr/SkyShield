@@ -592,7 +592,13 @@ def attack_injector(state: layout.ConsoleState, api: layout.ApiClient) -> None:
 
 
 def alert_feed(state: layout.ConsoleState, on_select) -> None:
-    """Right-hand Live Alert Feed: risk-sorted rows, severity badges, filters."""
+    """Right-hand Live Alert Feed: risk-sorted rows, severity badges, filters.
+
+    A row is built once, when its alert arrives, and then kept: the CSS
+    ``order`` property ranks it, the filters hide it and it is deleted only
+    when its alert is gone. Nothing tears the feed down while alerts stream
+    in, so a click always reaches the handler of the row it landed on.
+    """
     with ui.column().classes("w-full h-full no-wrap"):
         with ui.row().classes("items-center q-px-md q-pt-sm no-wrap w-full"):
             ui.label("LIVE ALERT FEED").classes("text-[10px] tracking-widest text-[#8b9bb4] font-bold")
@@ -611,32 +617,64 @@ def alert_feed(state: layout.ConsoleState, on_select) -> None:
         ui.separator().classes("bg-[#22304d]")
         with ui.scroll_area().classes("w-full flex-1").style("min-height: 0; height: 100%"):
             holder = ui.column().classes("w-full gap-1 q-px-sm")
-    drawn = {"revision": None, "selected": None}
+            empty = ui.label("No alerts yet — run a replay or inject an attack.").classes(
+                "text-caption text-[#8b9bb4] q-pa-sm text-center")
+    rows: dict[tuple, dict] = {}
+    last = {"count": None, "empty": None}
 
     def paint(_: str) -> None:
-        visible = state.visible_alerts()
-        count.set_text(str(len(visible)))
-        if drawn["revision"] == state.alerts_revision and drawn["selected"] == state.selected:
-            return
-        drawn["revision"], drawn["selected"] = state.alerts_revision, state.selected
-        holder.clear()
-        with holder:
-            if not visible:
-                ui.label("No alerts yet — run a replay or inject an attack.").classes(
-                    "text-caption text-[#8b9bb4] q-pa-sm text-center")
-            for alert in visible[:200]:
-                _alert_row(state, alert, on_select)
+        # rank, filter verdict and selection of every alert, in one pass over the risk-sorted list
+        ranked = {
+            _alert_key(alert): (rank, layout.severity_of(alert["risk_score"]) in state.severity_filter
+                                and alert.get("data_source") in state.provenance_filter)
+            for rank, alert in enumerate(state.alerts)
+        }
+        shown = sum(flag for _, flag in ranked.values())
+        if last["count"] != shown:
+            count.set_text(str(shown))
+            last["count"] = shown
+        if last["empty"] != (not shown):
+            empty.set_visibility(not shown)
+            last["empty"] = not shown
+        for key in [key for key in rows if key not in ranked]:  # the list was reset or trimmed
+            rows.pop(key)["row"].delete()
+        for key, (rank, shown) in ranked.items():
+            entry = rows.get(key)
+            if entry is None:
+                alert = state.alerts[rank]
+                with holder:
+                    row = _alert_row(state, alert, on_select)
+                entry = rows[key] = {"row": row, "identity": alert["icao24"], "rank": None, "shown": None,
+                                     "selected": alert["icao24"] == state.selected}  # the class was set on creation
+            if entry["rank"] != rank:  # the CSS order property ranks the row; the element stays where it is
+                entry["row"].style["order"] = str(rank)
+                entry["rank"] = rank
+            if entry["shown"] != shown:
+                entry["row"].set_visibility(shown)
+                entry["shown"] = shown
+            selected = entry["identity"] == state.selected
+            if entry["selected"] != selected:
+                entry["row"].classes.append("sky-selected") if selected else entry["row"].classes.remove("sky-selected")
+                entry["selected"] = selected
 
     layout.register_painter(paint)
 
 
-def _alert_row(state: layout.ConsoleState, alert: dict, on_select) -> None:
+def _alert_key(alert: dict) -> tuple:
+    """What makes one alert: its session, its verdict time and its aircraft."""
+    return (alert.get("session_id"), alert.get("timestamp"), alert.get("icao24"))
+
+
+def _alert_row(state: layout.ConsoleState, alert: dict, on_select) -> ui.row:
     risk = float(alert["risk_score"])
     severity = layout.severity_of(risk)
     colour = layout.SEVERITY_COLOR[severity]
     identity = alert["icao24"]
-    with ui.row().classes("sky-alert-row w-full items-center q-px-sm q-py-xs gap-2 no-wrap").style(
-            f"border-left-color:{colour}" + ("; background: var(--sky-alt)" if identity == state.selected else "")) as row:
+    row = ui.row().classes("sky-alert-row w-full items-center q-px-sm q-py-xs gap-2 no-wrap")
+    row.style["border-left-color"] = colour
+    if identity == state.selected:
+        row.classes.append("sky-selected")
+    with row:
         ui.label(f"{risk:.0f}").classes("text-h6 sky-num font-bold").style(f"color:{colour}; min-width: 34px")
         with ui.column().classes("gap-0 flex-1"):
             ui.label(identity.upper()).classes("sky-mono text-caption font-bold")
@@ -646,6 +684,7 @@ def _alert_row(state: layout.ConsoleState, alert: dict, on_select) -> None:
         ui.badge(layout.PROVENANCE_LABEL.get(provenance, provenance), color=layout.PROVENANCE_COLOR.get(provenance, "grey"),
                  text_color="black").props("dense outline")
     row.on("click", lambda _, identity=identity: on_select(identity))
+    return row
 
 
 def _alert_subtitle(alert: dict) -> str:

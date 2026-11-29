@@ -310,16 +310,39 @@ def _autoregressive(generator: np.random.Generator, count: int, decay: float, si
 
 def _gnss_record(plan: FlightPlan, truth: dict[str, np.ndarray], generator: np.random.Generator) -> pd.DataFrame:
     """Tracking-loop features and an independent position estimate for every message."""
-    count = len(truth["elapsed_s"])
+    return gnss_records(
+        plan.icao24, plan.region, plan.start, truth["elapsed_s"],
+        truth["latitude"], truth["longitude"], truth["altitude"], generator,
+    )
+
+
+def gnss_records(
+    icao24: str,
+    region: str,
+    start: pd.Timestamp,
+    elapsed_s: np.ndarray,
+    latitude: np.ndarray,
+    longitude: np.ndarray,
+    altitude: np.ndarray,
+    generator: np.random.Generator,
+) -> pd.DataFrame:
+    """A simulated receiver's tracking-loop record for one track.
+
+    Also gives flights of real datasets a GNSS twin (see
+    ``ml_pipeline.datasets``): the features follow the receiver noise model
+    below around whatever track is passed in. Every row is tagged
+    ``simulated_clean``, whatever the track's own provenance.
+    """
+    count = len(elapsed_s)
     carrier_noise = generator.uniform(42.0, 46.0) + _autoregressive(generator, count, 0.95, 0.25)
     sigma_position = generator.uniform(3.0, 8.0)
-    cos_latitude = np.cos(np.radians(truth["latitude"]))
+    cos_latitude = np.cos(np.radians(latitude))
     drift = generator.uniform(-50.0, 50.0)
     return pd.DataFrame(
         {
-            "icao24": plan.icao24,
-            "timestamp": plan.start + pd.to_timedelta(truth["elapsed_s"], unit="s"),
-            "region": plan.region,
+            "icao24": icao24,
+            "timestamp": start + pd.to_timedelta(elapsed_s, unit="s"),
+            "region": region,
             "data_source": config.DataSource.SIMULATED_CLEAN.value,
             "satellite_count": np.clip(
                 generator.integers(8, 15) + np.cumsum(generator.choice([-1, 0, 0, 0, 1], count)), 5, 16
@@ -327,16 +350,16 @@ def _gnss_record(plan: FlightPlan, truth: dict[str, np.ndarray], generator: np.r
             "cn0_db_hz_mean": carrier_noise,
             "cn0_db_hz_min": carrier_noise - generator.uniform(6.0, 12.0) + _autoregressive(generator, count, 0.8, 0.3),
             "pseudorange_residual_m": np.abs(1.2 + _autoregressive(generator, count, 0.6, 0.6)),
-            "clock_bias_m": generator.uniform(-3e5, 3e5) + drift * truth["elapsed_s"]
+            "clock_bias_m": generator.uniform(-3e5, 3e5) + drift * elapsed_s
             + np.cumsum(generator.normal(0.0, 20.0, count)),
             "clock_drift_mps": drift + _autoregressive(generator, count, 0.9, 3.0),
             "position_innovation_m": np.abs(generator.normal(0.0, 2.0, count)),
             "velocity_innovation_mps": np.abs(generator.normal(0.0, 0.08, count)),
             "agc_units": generator.uniform(22.0, 38.0) + _autoregressive(generator, count, 0.99, 0.15),
-            "gnss_latitude": truth["latitude"] + np.degrees(generator.normal(0.0, sigma_position, count) / geo.EARTH_RADIUS_M),
-            "gnss_longitude": truth["longitude"]
+            "gnss_latitude": latitude + np.degrees(generator.normal(0.0, sigma_position, count) / geo.EARTH_RADIUS_M),
+            "gnss_longitude": longitude
             + np.degrees(generator.normal(0.0, sigma_position, count) / (geo.EARTH_RADIUS_M * cos_latitude)),
-            "gnss_altitude_m": truth["altitude"] + generator.normal(0.0, 8.0, count),
+            "gnss_altitude_m": altitude + generator.normal(0.0, 8.0, count),
         }
     )[list(GNSS_COLUMNS)]
 

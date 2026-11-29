@@ -1,0 +1,11 @@
+# SkyShield - extras for verifying the operator console in a real browser.
+#
+# Install:  python -m pip install -r requirements-verify.txt
+#           python -m playwright install chromium
+#
+# Then, with the server running:  python scripts/verify_console.py
+#
+-r requirements.txt
+
+# ---- Browser verification (host only; not part of the Docker image) ----------
+playwright==1.65.2        # drives the console in a real Chromium (scripts/verify_console.py)

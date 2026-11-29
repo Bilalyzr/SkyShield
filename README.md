@@ -20,6 +20,13 @@ The project follows the SkyShield Product Requirements Document (PRD) v1.1.
 Every requirement, research question and experiment listed below comes from it.
 The stack is 100% Python: there is no Node.js, npm or JavaScript build step.
 
+> [!TIP]
+> **See it running in two commands** (from the repository root, dependencies
+> installed): `python scripts/run_all.py bootstrap` then
+> `python scripts/run_all.py serve`, and open <http://127.0.0.1:8000/>. With
+> Docker it is one command: `docker compose up --build`. The
+> [Quickstart](#quickstart) has both paths step by step.
+
 ## How it works
 
 SkyShield separates model stress-testing from live inference through two coupled
@@ -64,6 +71,7 @@ the checkout, so there is nothing to install besides the dependencies.
 │   ├── config.py         Data contract, provenance, seeds, split policy, E1-E9 catalogue
 │   ├── geo.py            Spherical distance, bearing and destination-point helpers
 │   ├── ingestion.py      Loads CSV/JSON/Parquet, validates, deduplicates, writes Parquet
+│   ├── datasets.py       Real-data folders (OpenSky, Mendeley, TEXBAT, OAKBAT): discovery, import, survey
 │   ├── splits.py         Leakage-safe train/val/test partitioning with manifests
 │   ├── features.py       Per-message kinematics, sliding windows, train-only scalers
 │   ├── physics.py        Kinematic feasibility rules with cited limits
@@ -72,10 +80,9 @@ the checkout, so there is nothing to install besides the dependencies.
 │   ├── adversarial_lab.py   FGSM/PGD/temporal evasion, poisoning, hardening (F7)
 │   ├── fusion.py         Calibrated meta-fusion into a 0-100 risk score (F8)
 │   ├── explainability.py SHAP and gradient attributions for alerts (F9)
-│   ├── models/
-│   │   ├── baselines.py      Random Forest and XGBoost, binary and multi-class (F3)
-│   │   └── sequence_model.py LSTM autoencoder and sequence classifier (F3)
-│   └── evaluation/       Reserved for the extended evaluation exports            (planned)
+│   └── models/
+│       ├── baselines.py      Random Forest and XGBoost, binary and multi-class (F3)
+│       └── sequence_model.py LSTM autoencoder and sequence classifier (F3)
 ├── backend/              FastAPI application, persistence and replay engine
 │   ├── main.py           REST + WebSocket API, app factory, mounts the console; `python -m backend.main`
 │   ├── database.py       SQLite engine, session management, in-place schema alignment
@@ -89,19 +96,26 @@ the checkout, so there is nothing to install besides the dependencies.
 │   ├── alert_drawer.py   Track & SHAP Inspector: slide-over drawer and its tab
 │   └── robustness_lab.py Robustness Lab: E1-E9 charts, headline tiles, CSV export
 ├── scripts/
-│   ├── generate_sample_data.py   Deterministic ADS-B and GNSS sample data
-│   ├── run_experiments.py        Multi-seed E1-E9 harness with artifact export
-│   └── verify_console.py         Drives the console in a real Chromium (Playwright)
-├── tests/                pytest suite: test_phase*.py, test_api.py, test_ui.py
-├── data/                 raw/, processed/, models/ (never committed)
-├── requirements.txt      Pinned dependencies
+│   ├── run_all.py               bootstrap / experiments / test / serve, on the host or with --docker
+│   ├── generate_sample_data.py  Deterministic ADS-B and GNSS sample data
+│   ├── run_experiments.py       Multi-seed E1-E9 harness with artifact export
+│   ├── docker_entrypoint.py     Checks the container's mounts, then runs its command
+│   └── verify_console.py        Drives the console in a real Chromium (Playwright)
+├── tests/                pytest suite: test_config.py, test_phase1-6.py, test_api.py, test_ui.py
+├── data/                 raw/, processed/, models/, artifacts/ and the alert store (never committed)
+├── Dockerfile            Multi-stage image: FastAPI + NiceGUI in one process on port 8000
+├── docker-compose.yml    One service; mounts ./data and a named volume for the database
+├── .dockerignore
+├── requirements.txt          Pinned dependencies
+├── requirements-verify.txt   requirements.txt plus Playwright, for verify_console.py only
 ├── pytest.ini
 ├── .env.example
 └── README.md
 ```
 
-`Dockerfile` and `docker-compose.yml` follow in the packaging phase. The
-contents of `data/` are never committed.
+The contents of `data/` are never committed. The container image contains only
+the code and its dependencies; it mounts `./data` and keeps the SQLite alert
+store on a named volume.
 
 ## Safety, legal and provenance guardrails
 
@@ -126,12 +140,14 @@ and screen.
 | ---------------------- | ------------------------------------------------------ | ---------------------------------- |
 | `real_recorded`        | Captured from real airspace or a public test battery   | OpenSky, Mendeley, TEXBAT, OAKBAT  |
 | `simulated_clean`      | Benign synthetic flight                                | Sample data generator              |
-| `simulated_attack`     | Attack injected by the software attack simulator (F6)  | `ml_pipeline/attacks`              |
-| `adversarial_perturbed`| Sample crafted by the adversarial or poisoning lab (F7)| `ml_pipeline/adversarial`          |
+| `simulated_attack`     | Attack injected in software: by the attack simulator, or by a dataset's authors | `ml_pipeline/attack_simulator.py`; the Mendeley dataset's injected rows |
+| `adversarial_perturbed`| Sample crafted by the adversarial or poisoning lab (F7)| `ml_pipeline/adversarial_lab.py`   |
 
 `simulated_clean` is an addition to the PRD's three tags. The synthetic flight
 generator needs an honest label for benign tracks, which are neither real
-recordings nor attacks.
+recordings nor attacks. The label is never taken from a file or a folder name:
+`ml_pipeline/datasets.py` tags whatever was *recorded* as `real_recorded` and
+whatever a dataset's authors *injected* as `simulated_attack`.
 
 ## Data contract
 
@@ -153,8 +169,8 @@ units. The contract itself is fixed in `ml_pipeline/config.py`.
   JSON document and its historical exports. Source headers are mapped onto
   canonical names through `ADSB_COLUMN_ALIASES` in `ml_pipeline/config.py`. Add
   the column names of any new dataset there.
-- Timestamps may be ISO strings, naive datetimes (taken as UTC), epoch seconds
-  or epoch milliseconds.
+- Timestamps may be ISO strings, naive datetimes (taken as UTC) or epoch
+  seconds, milliseconds, microseconds or nanoseconds (chosen by magnitude).
 - Rows that fail structural validation are dropped and logged with a count per
   reason: malformed `icao24`, missing or invalid timestamp, missing position,
   coordinates outside their defined range.
@@ -171,11 +187,11 @@ units. The contract itself is fixed in `ml_pipeline/config.py`.
   families in `config.TrackLabel` order). Benign rows have `label=0` and an
   empty `attack_type`.
 
-The Mendeley *ADS-B Message Injection Attacks Dataset* is not yet wired in: its
-column names are only published inside the download. Its labels are documented
-as 0 legitimate, 1 path modification, 2 ghost aircraft and 3 velocity drift. Add
-its headers to the alias table and pass its attack rows as `attack_mask` once
-the archive has been unpacked.
+The Mendeley *ADS-B Message Injection Attacks Dataset* mixes recorded and
+injected messages in one file. `ml_pipeline/datasets.py` splits it through the
+dataset's label column (0 legitimate, 1 path modification, 2 ghost aircraft,
+3 velocity drift) and reports what it did; the details, the mapping and the
+other three sources are in [Running real data](#running-real-data).
 
 ## Anti-leakage protocol
 
@@ -214,7 +230,8 @@ quantisation, missing fields, duplicated messages and a few corrupt rows. It
 also writes one GNSS tracking-feature record per message, with an independent
 position estimate. Every row is tagged `simulated_clean`. The same seed always
 produces byte-identical files. The GNSS features are plausible stand-ins, not
-recordings from TEXBAT or OAKBAT.
+recordings from TEXBAT or OAKBAT; extracted recordings go through
+`ml_pipeline/datasets.py` (see [Running real data](#running-real-data)).
 
 **Features.** `ml_pipeline/features.py` compares consecutive messages of an
 aircraft: inter-arrival time, Haversine displacement, position-implied ground
@@ -282,15 +299,24 @@ actually disturbs.
 **Experiment harness** (`scripts/run_experiments.py`).
 
 ```bash
+python scripts/run_all.py experiments        # or: python -m scripts.run_experiments
 python -m scripts.run_experiments --flights-per-cell 2 --days 3 --attacks-per-family 3
 ```
 
 Runs E1-E9 over `config.EXPERIMENT_SEEDS` (five seeds), aggregates every
 metric into mean / standard deviation / per-seed values, and writes
 `data/artifacts/experiment_metrics.json` plus seven publication-ready PNG
-plots. Every detector is thresholded identically at the false-alarm budget on
-clean validation windows, and all reported metrics come from the untouched
-test split. `--seeds`, `--output` and `--no-plots` control the run.
+plots. All reported metrics come from the untouched test split. The
+classifiers use their 0.5 probability threshold; the autoencoder's
+reconstruction-error threshold is placed at the false-alarm budget on clean
+validation windows, as is the fusion layer's. `--seeds`, `--output` and
+`--no-plots` control the run.
+
+`--dataset` chooses what the flights come from. `auto` (the default) uses real
+ADS-B files when `data/raw/opensky` or `data/raw/mendeley` holds any and the
+generated sample otherwise; `bootstrap` and `real` force one side. The export
+records which it was, the SHA-256 of every imported file and what became of
+its rows, so a reported number always states which bytes produced it.
 
 ## Attack simulation, detectors and the GNSS module
 
@@ -320,23 +346,24 @@ architecture and load with `weights_only=True`.
 
 **GNSS module.** `ml_pipeline/gnss_module.py` simulates spoofing scenarios on
 clean tracking records (position pull, elevated carrier power, shrinking-then-
-rising pseudorange residuals, clock drift — stand-ins for TEXBAT/OAKBAT until
-those batteries are wired in) and trains a spoofing classifier with
-leave-one-scenario-out cross-validation. Features are centred on each
-scenario's own median, because standing receiver offsets (clock bias, AGC)
-mean nothing across scenarios and would otherwise decide unseen folds; the
-false-alarm threshold is calibrated on clean scenarios held out of training.
+rising pseudorange residuals, clock drift) and trains a spoofing classifier
+with leave-one-scenario-out cross-validation. The simulated scenarios stand in
+for TEXBAT and OAKBAT; extracted per-epoch features of those batteries are
+imported by `ml_pipeline/datasets.py` and evaluated the same way, battery by
+battery and across batteries. Features are centred on each scenario's own
+median, because standing receiver offsets (clock bias, AGC) mean nothing
+across scenarios and would otherwise decide unseen folds; the false-alarm
+threshold is calibrated on clean scenarios held out of training.
 `cross_source_consistency` compares ADS-B and GNSS positions message by
 message and flags diverging pairs.
 
-Initial smoke numbers (`pytest tests/test_phase2.py -s` prints them) on the
-small sample, attacked with two attacks per family: binary detection at zero
-false alarms with 0.60 recall (Random Forest, ROC-AUC 0.98); the autoencoder
-scores attacked windows ~8.5x higher than clean ones; the GNSS classifier
-reaches 0.998 ROC-AUC out-of-scenario at a 5.6% false-alarm rate, 0.8%
-in serving. Ghost windows are the hardest class, as expected from their
-physical consistency. These are smoke benchmarks on synthetic data, not E1
-results: real numbers come from the experiment runner on the real datasets.
+The numbers of the five-seed run on the bootstrap sample are in the
+[Model Card](#model-card). In short: XGBoost is the strongest tabular detector
+(ROC-AUC 0.83, recall 0.52 at a false-alarm rate below 0.001), fusion holds
+that recall at a false-alarm rate of 0.010, the attack-family classifier names
+ghost aircraft best (recall 0.40) and never names drift (0.00), and the LSTM
+sequence classifier is the weakest detector by a wide margin. These are
+results on synthetic data; they characterise the detectors, not real airspace.
 
 ## Evaluation plan
 
@@ -359,7 +386,7 @@ a standard deviation.
 
 | ID  | Feature area              | Lives in                                                        |
 | --- | ------------------------- | ---------------------------------------------------------------- |
-| F1  | Data Ingestion            | `ml_pipeline/ingestion.py`                                     |
+| F1  | Data Ingestion            | `ml_pipeline/ingestion.py`, `ml_pipeline/datasets.py`          |
 | F2  | Feature Pipeline          | `ml_pipeline/features.py`                                      |
 | F3  | ML & Deep Models          | `ml_pipeline/models/baselines.py`, `models/sequence_model.py`  |
 | F4  | Physics Layer             | `ml_pipeline/physics.py`                                       |
@@ -368,7 +395,7 @@ a standard deviation.
 | F7  | Adversarial Lab           | `ml_pipeline/adversarial_lab.py`                                 |
 | F8  | Fusion & Calibration      | `ml_pipeline/fusion.py`                                          |
 | F9  | Explainability & UI       | `ml_pipeline/explainability.py`, `ui/`                           |
-| F10 | Reproducible Export       | `scripts/run_experiments.py`, `ml_pipeline/evaluation`           |
+| F10 | Reproducible Export       | `scripts/run_experiments.py`, `ml_pipeline/datasets.py`        |
 
 ## API contract
 
@@ -398,12 +425,21 @@ true track is still attributed to the attack that caused it.
 ### Serving the backend and the console
 
 ```bash
-python -m backend.main              # first run bootstraps the serving models (~20 s), then serves
-uvicorn backend.main:app --reload   # the same application, reloaded on every edit
+python -m backend.main                       # first run bootstraps the serving models (~15 s), then serves
+python scripts/run_all.py serve -- --reload  # the same application, reloaded on every edit
 ```
 
 One process serves the REST API, the WebSocket and the operator console:
-open `http://127.0.0.1:8000/` for the console and `/docs` for the API reference.
+open `http://127.0.0.1:8000/` for the console and `/docs` for the API
+reference.
+
+Both commands start the server with a single inference thread
+(`OMP_NUM_THREADS=1`): one update infers one window, where the OpenMP thread
+pools of PyTorch and XGBoost add scheduling jitter but no speed. On the
+development laptop, under the load of about thirty other containers, the worst
+of 99 replay updates went from 528 ms with the default pools to 172 ms, and
+the first-start bootstrap from 19.7 s to 14.3 s (one run each). Training and
+experiments are not affected: they keep every core.
 
 The inference service loads the XGBoost detector, the hardened LSTM, the
 physics engine, the fusion calibrator and a SHAP explainer once at startup;
@@ -436,71 +472,474 @@ How it stays smooth: the replay engine hands every event to each open console
 tab in-process. A listener only folds the event into that tab's state and
 raises a flag; a timer repaints at most eight times a second, and each painter
 updates existing elements (a marker moves, a trail appends a point, a label
-changes text) instead of rebuilding the page. Tab switches never lose the map
-or the charts.
+changes text, an alert row is re-ranked) instead of rebuilding the page. Tab
+switches never lose the map or the charts, and an alert row stays the same
+element from the moment it appears, so a click on it lands even while alerts
+stream in.
 
 To verify all of it in a real Chromium — start, inspect, inject until an alert
 is raised, pause, reset, lab charts, CSV download, and zero page, console or
 request errors — run, with the server up:
 
 ```bash
-python -m playwright install chromium                                  # once
-python scripts/verify_console.py --screenshots data/artifacts/screenshots
+python -m pip install -r requirements-verify.txt && python -m playwright install chromium   # once
+python scripts/verify_console.py --url http://127.0.0.1:8000/ --screenshots data/artifacts/screenshots
 ```
 
-## Getting started
+It runs against whichever server answers `--url`, the container's included.
+`requirements-verify.txt` is `requirements.txt` plus Playwright; the pytest
+suite and the container image do not need it.
 
-You need a 64-bit Python 3.11, 3.12 or 3.13 interpreter.
+## Quickstart
+
+Two roads to the same screen. You need either a 64-bit Python 3.11, 3.12 or
+3.13 interpreter, or Docker with the Compose plugin, and nothing else.
+
+### With a local Python environment
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate          # Windows
-source .venv/bin/activate       # macOS or Linux
+.venv\Scripts\activate               # Windows
+source .venv/bin/activate            # macOS or Linux
 
 python -m pip install -r requirements.txt
-python -m pytest
+python scripts/run_all.py bootstrap  # sample data -> dataset -> splits -> features -> serving models
+python scripts/run_all.py serve      # then open http://127.0.0.1:8000/
 ```
+
+`scripts/run_all.py` is the one entry point for the whole project. Every
+command runs real pipeline modules with the current interpreter and stops at
+the first failure, passing its exit code on:
+
+| Command                                   | What it does                                                                                                      |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `python scripts/run_all.py bootstrap`     | Generates the sample, ingests it and writes the splits, the window features and the serving models. About a minute; needs no external dataset. |
+| `python scripts/run_all.py serve`         | Serves the API and the console until Ctrl+C. `serve -- --reload` reloads on every edit.                           |
+| `python scripts/run_all.py test`          | The whole pytest suite, about five minutes. Whatever follows the command goes to pytest: `test -k ingestion -q`.   |
+| `python scripts/run_all.py experiments`   | E1-E9 over the five seeds, an hour or more, exported under `data/artifacts/`. Options go to the harness: `experiments --seeds 42`. |
+| `python scripts/run_all.py all`           | bootstrap, experiments, test, then serve.                                                                         |
+
+`bootstrap` leaves this behind:
+
+| Output                                             | Contents                                                               |
+| -------------------------------------------------- | ---------------------------------------------------------------------- |
+| `data/raw/sample/adsb_tracks.parquet`              | About 159,000 rows: 150 flights, 5 regions, 6 days                    |
+| `data/raw/sample/gnss_features.parquet`            | One tracking record per message                                        |
+| `data/raw/sample/generator_manifest.json`          | Seed, settings, counts and file hashes                                 |
+| `data/processed/adsb_clean.parquet`                | Canonical schema, deduplicated, every row tagged                       |
+| `data/processed/splits/<strategy>/`                | `train`, `val`, `test` Parquet and a `manifest.json`                   |
+| `data/processed/features/flight/`                  | Window tables and sequence tensors                                     |
+| `data/models/feature_scaler_flight.joblib`         | Fitted on the training split only                                      |
+| `data/models/serving/`                             | The served detectors, the fusion layer and a `manifest.json` with their held-out figures |
+
+Each step is also a module with a `--help` of its own (`python -m
+ml_pipeline.ingestion --help`, `python -m ml_pipeline.splits --help`, `python -m
+ml_pipeline.features --help`); `bootstrap` runs exactly these in order. The
+generator's `--flights-per-cell`, `--days` and `--regions` options scale the
+sample up or down.
 
 `pytest.ini` puts the repository root on the import path, so the suite runs
 without installing the packages. Scripts and pipeline stages are run as
-`python -m <module>` from the repository root for the same reason. The browser
-check of the console additionally needs Playwright's Chromium
-(`python -m playwright install chromium`); the pytest suite does not.
-
-### Generate the sample data and build the dataset
-
-These four commands need no external dataset. They take about a minute, most of
-it interpreter start-up.
-
-```bash
-python -m scripts.generate_sample_data
-python -m ml_pipeline.ingestion --input data/raw/sample/adsb_tracks.parquet --output data/processed/adsb_clean.parquet
-python -m ml_pipeline.splits --input data/processed/adsb_clean.parquet --output data/processed/splits
-python -m ml_pipeline.features --splits data/processed/splits/flight --output data/processed/features/flight
-```
-
-| Output                                             | Contents                                                        |
-| -------------------------------------------------- | --------------------------------------------------------------- |
-| `data/raw/sample/adsb_tracks.parquet`              | About 159,000 rows: 150 flights, 5 regions, 6 days             |
-| `data/raw/sample/gnss_features.parquet`            | One tracking record per message                                 |
-| `data/raw/sample/generator_manifest.json`          | Seed, settings, counts and file hashes                          |
-| `data/processed/adsb_clean.parquet`                | Canonical schema, deduplicated, every row tagged                |
-| `data/processed/splits/<strategy>/`                | `train`, `val`, `test` Parquet and a `manifest.json`            |
-| `data/processed/features/flight/`                  | Window tables and sequence tensors                              |
-| `data/models/feature_scaler_flight.joblib`         | Fitted on the training split only                               |
-
-Each command accepts `--help`. The generator's `--flights-per-cell`, `--days`
-and `--regions` options scale the sample up or down.
-
-To use real data instead, point `ml_pipeline.ingestion` at the CSV, JSON or
-Parquet files. Rows of a source without a `data_source` column are tagged
-`real_recorded`; pass `--default-data-source simulated_attack` for a file that
-holds only injected attack records.
+`python -m <module>` from the repository root for the same reason.
 
 Python 3.11 is the oldest supported version. The newest releases of NumPy,
 SciPy, XGBoost and SHAP require 3.12 or later, so those four are pinned to
 their last releases that still support 3.11. Python 3.12 or 3.13 is the better
 choice for day-to-day work.
+
+### With Docker Compose
+
+```bash
+docker compose up --build
+```
+
+The first build takes a few minutes: it installs every pinned dependency into
+a virtual environment inside the image. Then open <http://127.0.0.1:8000/>
+for the console, <http://127.0.0.1:8000/docs> for the API reference and
+<http://127.0.0.1:8000/api/v1/health> for the health check. One container,
+one port:
+
+- **Offline at run time.** Everything the server needs is installed at build
+  time, so a started container downloads nothing. The only outward request the
+  console makes is for the map's basemap tiles; without a network the map
+  falls back to its dark grid and everything else works.
+- **`./data` is a bind mount** at `/app/data`: what the host pipeline wrote is
+  what the container serves, and files dropped into `data/raw/` appear inside.
+  With no serving models there, the first start trains them (about 15 s); the
+  health check's start period allows for it.
+- **The alert store survives.** The SQLite database lives on the named volume
+  `skyshield-state`, so alerts, track points and replay history are kept
+  across `docker compose down` and image rebuilds.
+- **Locked down.** The container runs as an unprivileged user (uid 10001) on a
+  read-only root filesystem with every Linux capability dropped, and reports
+  healthy only when `/api/v1/health` answers 200.
+
+```bash
+docker compose logs -f skyshield                                         # follow the server log
+docker compose down                                                      # stop; ./data and the volume are kept
+docker compose run --rm skyshield python scripts/run_all.py test         # the suite, inside the image
+docker compose run --rm skyshield python scripts/run_all.py bootstrap    # bootstrap into ./data, inside the image
+docker compose run --rm skyshield python scripts/run_all.py experiments  # experiments, inside the image
+docker compose run --rm skyshield python -m ml_pipeline.datasets         # survey data/raw, inside the image
+```
+
+`python scripts/run_all.py --docker <command>` runs the same through the
+helper: `--docker serve` is `docker compose up --build`, `--docker build` and
+`--docker down` are the compose commands of that name, and `--docker
+bootstrap`, `experiments` and `test` start the one-off containers above.
+
+Variables, from the shell or from a `.env` file next to `docker-compose.yml`:
+
+| Variable              | Default    | Purpose                                                                                              |
+| --------------------- | ---------- | ---------------------------------------------------------------------------------------------------- |
+| `SKYSHIELD_BIND`      | `127.0.0.1`| Host interface to publish port 8000 on. The non-operational prototype stays unreachable from the network unless this is `0.0.0.0`. |
+| `SKYSHIELD_PORT`      | `8000`     | Host port; the container's own port stays 8000.                                                      |
+| `SKYSHIELD_LOG_LEVEL` | `INFO`     | `DEBUG`, `INFO`, `WARNING` or `ERROR`.                                                               |
+
+Port 8000 taken? `SKYSHIELD_PORT=8001 docker compose up --build`
+(PowerShell: `$env:SKYSHIELD_PORT = 8001` first).
+
+The suite inside the image skips one test, `docker compose config`, which
+needs the Docker CLI the image does not carry; the host run covers it.
+
+## Running real data
+
+SkyShield fetches nothing itself. Each source has its own access procedure,
+so you download the files and drop them into `data/raw/`. Four folders, one
+per source; the folder decides how a file is read, so keep the names:
+
+```
+data/raw/
+├── sample/      the generated bootstrap sample (not real; leave it alone)
+├── opensky/     state vectors exported from OpenSky's historical database
+├── mendeley/    the ADS-B Message Injection Attacks Dataset
+├── texbat/      per-epoch tracking features you extracted from TEXBAT recordings
+└── oakbat/      the same for OAKBAT
+```
+
+Files may be CSV, JSON (OpenSky's `states` document) or Parquet (`.parquet`,
+`.pq`), in subfolders if you like. Files named `README*`, `LICENSE*`,
+`CITATION*` and hidden files are ignored, so a dataset's own notes can stay
+next to it; every other file is hashed (SHA-256) and imported. Nothing here
+decodes radio signals: raw IQ recordings are never read, only tracking
+features (PRD 6.1).
+
+### 1. OpenSky: recorded flights
+
+OpenSky's historical database is queried through Trino after a one-time access
+request: register at <https://opensky-network.org>, verify the address, then
+*My OpenSky → Request Data Access* ([official guide](https://openskynetwork.github.io/opensky-api/trino.html)).
+With the [Trino CLI](https://trino.io/docs/current/client/cli.html) installed,
+export one hour of state vectors as CSV (use your lowercase OpenSky user
+name; a browser window opens for the login). `CSV_HEADER` writes the column
+names as the first line, which ingestion needs:
+
+```bash
+trino --user="$USER" --password --server=https://trino.opensky-network.org \
+      --external-authentication --catalog minio --schema osky \
+      --output-format=CSV_HEADER \
+      --execute "SELECT time, icao24, lat, lon, velocity, heading, vertrate, callsign,
+                        onground, spi, squawk, baroaltitude, geoaltitude
+                 FROM state_vectors_data4
+                 WHERE hour = 1717243200
+                   AND time - lastcontact <= 15
+                   AND lat IS NOT NULL AND lon IS NOT NULL" \
+      > data/raw/opensky/2024-06-01T12.csv
+```
+
+`hour = 1717243200` is the start of 2024-06-01 12:00 UTC: the Unix timestamp
+of the hour, OpenSky's partition column, which every query must filter on.
+`time - lastcontact <= 15` drops stale vectors, as OpenSky recommends. Keep to
+the database's rules: query hour by hour, at most two queries at once, none
+longer than 30 minutes. Export several hours over at least three UTC days and
+across at least three regions if you want E6's held-out splits to run. Units
+are OpenSky's (metres, metres per second, Unix seconds), which is what the
+data contract expects; `time` has one-second resolution, so messages of one
+aircraft inside the same second collapse into one row.
+
+### 2. Mendeley: recorded flights with the authors' attacks
+
+The *ADS-B Message Injection Attacks Dataset* (Hadjar Ould Slimane, Mendeley
+Data 2022, [doi:10.17632/6fhw732ccz.1](https://doi.org/10.17632/6fhw732ccz.1),
+CC BY 4.0) holds 22,316 messages: authentic OpenSky samples labelled 0 and
+injected ones labelled 1 (path modification), 2 (ghost aircraft injection)
+and 3 (velocity drift); the fields are listed in Slimane et al. (2022)
+([NSF PAR](https://par.nsf.gov/servlets/purl/10354439)). Unpack the download
+into `data/raw/mendeley/` and keep the `Label` column.
+
+SkyShield reads the file through its label column and reports what became of
+every row:
+
+- **Label 0** messages are recorded flights: tagged `real_recorded`, they are
+  the victims the attack simulator works on.
+- **Labels 1 and 2** are injected rows, tagged `simulated_attack` whatever the
+  file says, and filed as `drift` and `ghost`. An injected row that carries the
+  same aircraft identity and timestamp as a recorded message takes its place,
+  so no injected message is lost to deduplication; the count is reported as
+  `replaced_recorded_rows`.
+- **Label 3** (velocity drift) has no SkyShield family — the four families
+  differ in *what* is falsified, not how — so those rows are left out and
+  counted. To treat them as position drifts instead, say so:
+  `--label-map 3=drift`. The mapping in force is recorded in the export.
+- `RSS` and `Doppler Shift` are not used by any detector; they are ignored.
+
+SkyShield assumes OpenSky's units for every file (metres, metres per second,
+vertical rate in metres per second). The dataset's legitimate messages are
+OpenSky samples, so this should hold; confirm it in the readme inside the
+download before trusting the physics limits.
+
+### 3. TEXBAT and OAKBAT: GNSS tracking features
+
+TEXBAT (UT Austin Radionavigation Lab, raw GPS L1 recordings of clean and
+spoofed scenarios) and OAKBAT (Oak Ridge National Laboratory; Albright et
+al., ION GNSS+ 2020; [OSTI record](https://www.osti.gov/biblio/1664429) and
+the `oakbat` GitHub organisation) are sets of receiver recordings. SkyShield
+does not decode them: extract per-epoch tracking features with a software
+receiver of your choice and write one table per battery (or per scenario)
+into `data/raw/texbat/` or `data/raw/oakbat/`. This extraction is a manual
+step outside this repository.
+
+A table is valid when it has:
+
+| Column (accepted spellings)                                             | Meaning                                          |
+| ----------------------------------------------------------------------- | ------------------------------------------------ |
+| `scenario` (`scenario`, `scenario_name`, `data_set`, `recording`, ...)   | Scenario name; without it, the file's name is used |
+| `timestamp` (`timestamp`, `time`, `epoch`, `rx_time`, `tow_s`)           | Epoch time: Unix seconds; milliseconds to nanoseconds are recognised by magnitude. A receiver time of week in seconds is accepted too, as the classifier needs only the order and spacing of epochs within a scenario. |
+| `satellite_count` (`num_sats`, `n_sats`, `sv_count`, ...)                | Satellites tracked                                |
+| `cn0_db_hz_mean`, `cn0_db_hz_min` (`cn0_mean`, `cno_min`, ...)           | Carrier-to-noise of the tracked satellites, dB-Hz |
+| `pseudorange_residual_m`                                                | Pseudorange residual, metres                      |
+| `clock_bias_m`, `clock_drift_mps`                                       | Receiver clock bias and drift                    |
+| `position_innovation_m`, `velocity_innovation_mps`                       | Kalman-filter innovations                        |
+| `agc_units` (`agc`, `gain`)                                             | Automatic gain control                           |
+| `is_spoofed` (`spoofed`, `label`, `is_attack`)                           | 1 for a spoofed epoch, 0 for a clean one (`true`/`false`, `spoofed`/`clean` also parse) |
+
+Rows are tagged `real_recorded`, spoofed epochs carry the attack family
+`gnss_spoofing`. A battery must contain both clean and spoofed scenarios and
+at least one scenario with clean *and* spoofed epochs; otherwise the import
+stops with a `ValueError`, because the detector is trained on clean scenarios
+and evaluated on unseen ones. The classifier is then trained and evaluated
+per battery with leave-one-scenario-out cross-validation and across
+batteries (train on one, test on the other).
+
+Honest status: the table above is SkyShield's own contract, so your
+extraction has to produce these columns. The importer is tested on stand-in
+tables that follow it; no real TEXBAT or OAKBAT recording was available on
+the development machine (the TEXBAT site did not answer), so it has not yet
+run on the real files. Check the import report before citing a number.
+
+### 4. Check, then run
+
+```bash
+python -m ml_pipeline.datasets                        # what was found, what became of it, can it be used
+python -m ml_pipeline.datasets --label-map 3=drift    # the same, with the mapping you intend to run with
+python -m ml_pipeline.datasets --json > data/artifacts/real_data_survey.json
+
+python scripts/run_all.py experiments                 # auto: real ADS-B files as soon as there are any
+python -m scripts.run_experiments --dataset real --label-map 3=drift \
+       --min-track-messages 120 --attack-messages 60  # short real tracks need smaller attacks
+```
+
+The survey hashes every file, splits each one into recorded and injected rows,
+and counts aircraft with a long enough gap-free run. Its verdict comes from
+the harness's own rule, so a capture it calls usable will start, and one it
+refuses names every reason. Real tracks are shorter and gappier than the
+generated ones: when the simulator refuses, lower `--min-track-messages`
+together with `--attack-messages`, or `--attacks-per-family`, or export more
+hours. Holding out whole regions or days (E6) needs at least three of each;
+with fewer, those two strategies are skipped and the export says so.
+
+In the export, the top-level `dataset` block records which files were read
+(with hashes), what became of their rows, the label mapping and any skipped
+strategy. Compare the real-data numbers with the bootstrap numbers of the
+[Model Card](#model-card): the gap between them is the honest measure of how
+far synthetic results transfer.
+
+## Model Card
+
+**Model.** SkyShield's served set, built by `InferenceService.bootstrap` and
+loaded once per process:
+
+| Component          | What it is                                                                                   | Fitted on                                              |
+| ------------------ | -------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| XGBoost detector   | Gradient-boosted trees over the 56 window features; gives the ML anomaly score               | training windows, clean and attacked                   |
+| Hardened LSTM      | Sequence classifier over 30-message windows; names the family of an alert; PGD adversarial training, ε = 0.1 | training windows plus adversarial examples regenerated every epoch |
+| Physics rules      | Kinematic feasibility limits per aircraft class; no learned weight                            | nothing: cited limits                                  |
+| Fusion             | Logistic regression over the three evidence streams, isotonic-calibrated; threshold at the 1 % false-alarm budget | training and clean validation windows   |
+| SHAP               | TreeExplainer attributions of the XGBoost detector                                           | —                                                      |
+
+|             |                                                                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Version     | Project `0.1.0`. Served set: `data/models/serving/manifest.json`. Experiment export: `data/artifacts/experiment_metrics.json`, generated 2026-11-27 from seeds 42, 7, 123, 2024 and 31415. |
+| Intended use | Academic evaluation of the adversarial robustness of ADS-B and GNSS attack detectors, and the operator-console demonstration.         |
+| Out of scope | Anything operational. Not a certified aviation safety system; it drives no radio and no live network.                               |
+| Training data | The generated bootstrap sample only (see the [Data Card](#data-card)). No real capture contributed to any number below.             |
+| Metrics     | Test split only, mean ± standard deviation over the seeds, every detector on the same windows.                                        |
+
+**Detection (E1, binary).**
+
+| Detector              | Precision    | Recall       | False-alarm rate | ROC-AUC       | PR-AUC        |
+| --------------------- | ------------ | ------------ | ---------------- | ------------- | ------------- |
+| Random Forest         | 0.73 ± 0.39  | 0.51 ± 0.33  | 0.004 ± 0.008    | 0.87 ± 0.08   | 0.74 ± 0.15   |
+| **XGBoost (served)**  | 0.80 ± 0.40  | 0.52 ± 0.33  | 0.000 ± 0.000    | 0.83 ± 0.10   | 0.70 ± 0.18   |
+| LSTM classifier       | 0.02 ± 0.02  | 0.26 ± 0.34  | 0.611 ± 0.155    | 0.38 ± 0.16   | 0.05 ± 0.02   |
+| LSTM autoencoder      | 0.23 ± 0.14  | 0.10 ± 0.09  | 0.011 ± 0.006    | 0.61 ± 0.08   | 0.19 ± 0.07   |
+
+A test split holds about 48 attacked windows, so single-seed numbers are
+coarse. On the four seeds whose test split holds attacked windows, XGBoost's
+recall is 0.63, 0.58, 0.37 and 1.00; seed 123's holds none, which counts as 0
+and explains the wide spread.
+
+**Attack family (E2, per-class recall of the five-class classifiers).**
+
+| Truth            | Random Forest | XGBoost | LSTM classifier |
+| ---------------- | ------------- | ------- | --------------- |
+| clean            | 1.00          | 1.00    | 0.41            |
+| ghost            | 0.29          | 0.40    | 0.00            |
+| drift            | 0.00          | 0.00    | 0.00            |
+| replay           | 0.00          | 0.01    | 0.08            |
+| icao_spoofing    | 0.25          | 0.17    | 0.13            |
+| macro            | 0.48          | 0.48    | 0.10            |
+
+A drift is built to stay kinematically plausible, so to a sequence model its
+windows look clean. In the console it is the physics rules that surface a
+position drift, and the fusion layer that raises the alert.
+
+**Fusion ablation (E4, XGBoost detector).**
+
+| Evidence fused               | Detection recall | False-alarm rate |
+| ---------------------------- | ---------------- | ---------------- |
+| ML anomaly score alone       | 0.519            | 0.024            |
+| All three streams, no physics | 0.537            | 0.012            |
+| All three streams             | 0.522            | 0.010            |
+
+Mean fusion weights: ML anomaly 9.38, physics 0.55, cross-source −0.75. The
+physics stream buys the false-alarm budget, not recall.
+
+**Adaptive adversary (E3, the LSTM sequence classifier; clean recall 0.31).**
+
+| Evasion attack                   | ε = 0.01         | ε = 0.05         | ε = 0.1          | ε = 0.3          |
+| -------------------------------- | ---------------- | ---------------- | ---------------- | ---------------- |
+| FGSM: recall / attack success    | 0.28 / 0.21      | 0.21 / 0.23      | 0.21 / 0.25      | 0.20 / 0.31      |
+| PGD: recall / attack success     | 0.27 / 0.21      | 0.18 / 0.35      | 0.13 / 0.48      | 0.10 / 0.55      |
+
+Message shift: recall 0.35, attack success 0.14. Time warp: 0.31 and 0.05.
+
+**Hardening (E5, four seeds; seed 123 was skipped).**
+
+| Model                    | Robust accuracy under PGD | Clean accuracy | Training time |
+| ------------------------ | ------------------------- | -------------- | ------------- |
+| Standard training        | 0.13                      | 0.42           | 12.8 s        |
+| PGD adversarial training | 0.33                      | 0.28           | 18.4 s        |
+
+**Generalisation (E6, XGBoost detector).**
+
+| Split                        | F1    | PR-AUC | Recall | F1 drop |
+| ---------------------------- | ----- | ------ | ------ | ------- |
+| In-domain (held-out flights) | 0.90  | 0.70   | 0.52   | —       |
+| Unseen regions               | 0.64  | 0.56   | 0.18   | 0.26    |
+| Unseen days                  | 0.74  | 0.49   | 0.35   | 0.17    |
+
+**Poisoning and sanitization (E7, XGBoost detector; attacked training labels flipped to clean).**
+
+| Nominal rate | Achieved      | Recall without sanitization | Recall with sanitization | Clean baseline |
+| ------------ | ------------- | --------------------------- | ------------------------ | -------------- |
+| 1 %          | 1.0 %         | 0.340                       | 0.477                    | 0.516          |
+| 5 %          | 4.5 %         | 0.000                       | 0.000                    | 0.516          |
+| 10 %         | 4.7 %         | 0.000                       | 0.000                    | 0.516          |
+
+Only about 180 attacked training labels exist to flip, which caps the nominal
+5 % and 10 % settings at 4.5 % and 4.7 %. At that point detection collapses
+with or without sanitization; sanitization, which removes about 3 % of the
+clean training rows as outliers, recovers most of the loss at 1 %.
+
+**Latency (E8).** 116.6 ± 22.6 ms per track update, p95 140.4 ms, p99
+151.7 ms, 8.9 track updates per second, 737 MB peak RAM, 77.5 % CPU, against
+a 1000 ms budget; 40 updates per seed. Measured in the harness process with
+the libraries' default thread pools, on the development laptop; the server
+runs single-threaded (see [Serving](#serving-the-backend-and-the-console)).
+
+**Explanations (E9).** The top SHAP drivers agree with the mechanism of the
+injected attack in 1.00 ± 0.00 of the explained alerts (36.4 windows per
+seed).
+
+**GNSS spoofing (leave-one-scenario-out, simulated scenarios).** ROC-AUC
+0.997 to 0.999 and recall 0.995 to 0.997 across the seeds, at a false-alarm
+rate of 0.025 to 0.076 over the nine evaluable folds of thirty: above the
+1 % budget in every seed.
+
+**The served set** (`data/models/serving/manifest.json`; seed 42, six
+classifier epochs): held-out detection precision 1.00, recall 0.625,
+false-alarm rate 0.00, ROC-AUC 0.81; fusion threshold 0.44; weights ML
+anomaly 9.18, physics 0.63, cross-source 0.22.
+
+**Limitations.**
+
+- Every number comes from synthetic flights and software attacks. The
+  real-data path exists and is tested on stand-ins, but no real capture has
+  been evaluated yet; until one is, these figures characterise the detectors
+  on this generator, not on real airspace.
+- The detectors miss about half of the attacked windows, and the family label
+  on an alert comes from the weakest model: treat it as a hint. The SHAP
+  drivers and the physics rule cards in the inspector are the better
+  explanation of an alert.
+- A hardened LSTM still lets an adaptive PGD attacker through two times in
+  three, at the cost of a third of its clean accuracy.
+- Training labels poisoned at five percent or more defeat the detector with
+  or without sanitization.
+- The GNSS false-alarm rate is above its budget in every seed, and the GNSS
+  scenarios are simulated stand-ins for TEXBAT and OAKBAT.
+- During replay the cross-source stream is zero (no GNSS feed), and with real
+  ADS-B files its reference comes from a simulated receiver
+  (`datasets.gnss_reference`).
+- Test splits are small (about 48 attacked windows), so per-seed spread is
+  wide; read the means together with the standard deviations.
+
+## Data Card
+
+SkyShield has two kinds of data: the generated bootstrap sample, which every
+reported number is built on, and the real-data import path, whose importer is
+tested on stand-in tables: OpenSky's and Mendeley's published layouts, and
+SkyShield's own table contract for TEXBAT and OAKBAT.
+
+### Bootstrap sample
+
+|                 |                                                                                                                                      |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Purpose         | Train and evaluate every detector when no real capture is at hand; feed the console demo.                                             |
+| Source          | Generated by `scripts/generate_sample_data.py` from flight-profile models. No real aircraft, route, callsign or identity.             |
+| Size            | About 159,000 ADS-B rows: 150 flights over 5 regions and 6 days, and one GNSS tracking record per message.                            |
+| Harness sample  | Per seed: 30 flights, 174 to 2,399 messages each (about 31,500 messages), plus 1,440 injected attack rows, 360 per family; 33 aircraft identities; 4,484 / 921 / 896 train / validation / test windows. |
+| Composition     | Airliners crossing five named regions (London TMA, Frankfurt, New York, Dubai, Singapore) with cruise, climb, descent and coordinated turns; sensor noise, broadcast quantisation, missing fields, duplicated messages and a few corrupt rows. |
+| Attacks         | Ghost, drift, replay and ICAO spoofing, injected in software by `ml_pipeline/attack_simulator.py`, three per family per seed.        |
+| Provenance      | Every row tagged `simulated_clean`; attack rows `simulated_attack`, with `attack_type` and `label`. The tag is never inferred from a file or folder name. |
+| Collection      | Deterministic: the same seed gives byte-identical files. `generator_manifest.json` records the seed, settings, counts and file hashes. |
+| Splits          | Whole aircraft (`icao24`), 70 / 15 / 15 %, never shuffled across splits; `cross_region` and `cross_time` hold out whole regions and days; GNSS uses leave-one-scenario-out. Every split is asserted disjoint before it is written. |
+| Preprocessing   | Validated and deduplicated by `ml_pipeline/ingestion.py`; 56 window features over 30-message windows, starting every 5 messages; a median imputer and standard scaler fitted on the training split only. |
+| Known limitations | Synthetic motion is smoother than real traffic: few coverage gaps, no weather, no mode-S outliers and no receiver artefacts beyond those simulated. GNSS features are stand-ins, not recordings. |
+| Retention       | Never committed; regenerate with `python scripts/run_all.py bootstrap`.                                                                               |
+
+### Real data
+
+| Source     | What it is                                                            | Where it goes            | Licence and citation                                                        |
+| ---------- | --------------------------------------------------------------------- | ------------------------ | --------------------------------------------------------------------------- |
+| OpenSky    | Recorded state vectors from the historical database (Trino)           | `data/raw/opensky/`      | OpenSky Network terms for research accounts; cite Schäfer et al., *Bringing up OpenSky*, IPIN 2014. |
+| Mendeley   | OpenSky samples plus the authors' injected attacks, 22,316 messages   | `data/raw/mendeley/`     | CC BY 4.0; cite Hadjar Ould Slimane, Mendeley Data, 2022, doi:10.17632/6fhw732ccz.1. |
+| TEXBAT     | Raw GPS L1 recordings, clean and spoofed (UT Austin)                   | `data/raw/texbat/`       | As the Radionavigation Lab's page states; cite the dataset and its paper.   |
+| OAKBAT     | Raw GPS recordings, clean and spoofed (Oak Ridge)                      | `data/raw/oakbat/`       | As the distribution states; cite Albright et al., ION GNSS+ 2020.            |
+
+- **Provenance.** Recorded rows are tagged `real_recorded`; rows a dataset's
+  authors injected are tagged `simulated_attack`. Every file is hashed and the
+  export records the hash, the row counts and the label mapping in force.
+- **Preprocessing.** The same ingestion and validation as the sample; real
+  ADS-B comes without GNSS, so the cross-source reference is a simulated
+  receiver following each recorded flight (`datasets.gnss_reference`), tagged
+  `simulated_clean`.
+- **Known limitations.** Real tracks are shorter and gappier than simulated
+  ones, which lowers the share of aircraft the attack simulator can use; the
+  survey (`python -m ml_pipeline.datasets`) says how many. The importers have
+  not yet run on the real files; see [Running real data](#running-real-data).
+- **Retention.** Never committed. `data/raw/` is in `.gitignore` and in
+  `.dockerignore`.
 
 ## Configuration
 
@@ -533,4 +972,4 @@ The system is built in the order below. Each phase ends with its tests passing.
 | 3     | Adversarial lab, fusion, explainability, E1-E9 harness             | Robustness results and artifact export   | Done    |
 | 4     | FastAPI backend, SQLite persistence, async replay engine           | Working API contract and live replay     | Done    |
 | 5     | NiceGUI operator console (monitor, inspector, robustness lab)       | Dark-mode console verified in a browser  | Done    |
-| 6     | Docker packaging, end-to-end demo                                   | Container stack                         | Planned |
+| 6     | Docker packaging, end-to-end verification, academic documentation   | Container stack, Model Card and Data Card | Done    |

@@ -1,0 +1,70 @@
+# SkyShield — one service, one port.
+#
+#     docker compose up --build          # http://127.0.0.1:8000/  (API docs: /docs)
+#     docker compose down                # stop; the volumes and ./data are kept
+#
+# The container downloads nothing at run time. The only outward request the
+# console makes is for the map's basemap tiles; without a network the map falls
+# back to its dark grid and everything else works.
+#
+# Two mounts keep state across `docker compose down` and image rebuilds:
+#   - ./data           models, experiment artifacts, sample and real datasets
+#                      (a bind mount: what the host pipeline writes is what the
+#                      container serves, and files dropped into data/raw/ appear)
+#   - skyshield-state  the SQLite alert store (a named volume: POSIX file
+#                      locking, independent of how the host mounts directories)
+#
+# Variables (shell or a .env file next to this file):
+#   SKYSHIELD_BIND    host interface to publish port 8000 on; 127.0.0.1 by
+#                     default, so the non-operational prototype is not
+#                     reachable from the network. Use 0.0.0.0 for a LAN demo.
+#   SKYSHIELD_PORT    host port (container port stays 8000).
+#   SKYSHIELD_LOG_LEVEL   DEBUG, INFO (default), WARNING or ERROR
+
+name: skyshield
+
+services:
+  skyshield:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: skyshield:local
+    container_name: skyshield
+    init: true
+    restart: unless-stopped
+    ports:
+      - "${SKYSHIELD_BIND:-127.0.0.1}:${SKYSHIELD_PORT:-8000}:8000"
+    environment:
+      SKYSHIELD_HOST: 0.0.0.0          # listen on every interface inside the container
+      SKYSHIELD_PORT: "8000"
+      SKYSHIELD_LOG_LEVEL: ${SKYSHIELD_LOG_LEVEL:-INFO}
+      SKYSHIELD_DATABASE_URL: sqlite:////var/lib/skyshield/skyshield.db
+      MPLCONFIGDIR: /tmp/matplotlib
+    volumes:
+      - ./data:/app/data
+      - skyshield-state:/var/lib/skyshield
+    # the root filesystem stays as the image built it; scratch space is a tmpfs
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      # exit code 0 only when /api/v1/health answers 200 (sys.exit(True) would exit 1)
+      test: ["CMD", "python", "-c",
+             "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      # the first start of an empty data directory bootstraps the serving models
+      start_period: 180s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  skyshield-state:

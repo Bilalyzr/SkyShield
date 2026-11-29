@@ -3,14 +3,24 @@
 Routes are registered before any UI mount, per the note in ``backend/__init__``.
 Run from the repository root::
 
-    python -m backend.main            # serves on settings host/port
-    uvicorn backend.main:app          # equivalent
+    python -m backend.main                       # serves on settings host/port
+    python scripts/run_all.py serve -- --reload  # the same, reloaded on every edit
+
+Both start the server with a single inference thread (``OMP_NUM_THREADS=1``):
+one update infers one window, where the OpenMP thread pools of the detectors
+add scheduling jitter but no speed. A plain ``uvicorn backend.main:app`` also
+works and keeps the libraries' defaults.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import weakref
+
+if __name__ == "__main__":
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -119,12 +129,10 @@ def create_app(
         database.init(database_url or config.settings.sqlalchemy_url)
         if state["service"] is None:
             serving_dir = config.DATA.models / "serving"
-            try:
+            if bootstrap_if_missing:
+                state["service"] = InferenceService.prepare(serving_dir)  # loads, or trains once
+            else:
                 state["service"] = InferenceService.load(serving_dir)
-            except FileNotFoundError:
-                if not bootstrap_if_missing:
-                    raise
-                state["service"] = InferenceService.bootstrap(serving_dir)
         state["manager"] = ReplayManager(state["service"])
         state["latency"] = None  # populated lazily by /health
         yield

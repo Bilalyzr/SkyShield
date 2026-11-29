@@ -88,6 +88,22 @@ class InferenceService:
     # -- construction ------------------------------------------------------
 
     @classmethod
+    def prepare(cls, models_dir: Path | str | None = None) -> InferenceService:
+        """The serving set, trained first when there is none yet.
+
+        What the server does on its first start, done ahead of time by
+        ``scripts.run_all.py bootstrap``, so that the start is quick and a
+        container does not have to write to its data mount. ``models_dir``
+        defaults to the serving location under ``data/models``.
+        """
+        directory = Path(models_dir) if models_dir is not None else config.DATA.models / "serving"
+        try:
+            return cls.load(directory)
+        except FileNotFoundError:
+            print(f"no serving models under {directory}: training them now (about half a minute) ...", flush=True)
+            return cls.bootstrap(directory)
+
+    @classmethod
     def load(cls, models_dir: Path | str) -> InferenceService:
         """Load a bootstrapped artifact set; raises when the directory is empty."""
         import shap

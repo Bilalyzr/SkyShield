@@ -210,17 +210,20 @@ ADSB_VALUE_BOUNDS: dict[str, tuple[float, float]] = {
 }
 
 #: Source headers mapped onto canonical names when a file is loaded; the first
-#: match wins. These cover OpenSky's live and historical exports. Add the column
-#: names of other datasets here once their files have been inspected.
+#: match wins. These cover OpenSky's live and historical exports (``lat``,
+#: ``lon``, ``vertrate``, ``baroaltitude``) and the Mendeley ADS-B injection
+#: dataset, which reuses them. Add the column names of other datasets here once
+#: their files have been inspected.
 ADSB_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "icao24": ("icao24",),
     "timestamp": ("timestamp", "time", "time_position", "lastposupdate"),
     "latitude": ("latitude", "lat"),
     "longitude": ("longitude", "lon", "lng"),
-    "altitude": ("altitude", "baro_altitude", "alt"),
+    # barometric first: it is the reported altitude of the state-vector schema
+    "altitude": ("altitude", "baro_altitude", "baroaltitude", "alt", "geo_altitude", "geoaltitude"),
     "velocity": ("velocity", "ground_speed"),
     "heading": ("heading", "true_track", "track"),
-    "vertical_rate": ("vertical_rate", "vertrate"),
+    "vertical_rate": ("vertical_rate", "vertrate", "vertical rate", "verticalrate", "vert_rate"),
 }
 
 #: Columns SkyShield adds to every record it stores or serves (PRD section 4.2).

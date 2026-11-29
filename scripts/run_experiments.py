@@ -15,6 +15,14 @@ Usage from the repository root::
 
     python -m scripts.run_experiments                 # all seeds, bootstrap data
     python -m scripts.run_experiments --seeds 42 7    # subset
+    python -m scripts.run_experiments --dataset real  # real ADS-B files under data/raw
+
+With ``--dataset auto`` (the default) real ADS-B files are used when any sit
+in ``data/raw/opensky`` or ``data/raw/mendeley``, and the generator otherwise;
+SkyShield's four attack families are simulated on whichever flights are used.
+TEXBAT/OAKBAT feature tables in ``data/raw/texbat`` and ``data/raw/oakbat``
+drive the GNSS experiments whenever they are present. The export records every
+imported file with its SHA-256.
 """
 
 from __future__ import annotations
@@ -25,7 +33,7 @@ import platform
 import tempfile
 import time
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -44,6 +52,7 @@ from ml_pipeline import (
     adversarial_lab,
     attack_simulator,
     config,
+    datasets,
     explainability,
     features,
     fusion as fusion_module,
@@ -58,11 +67,12 @@ from scripts import generate_sample_data as generator
 METRICS_FILE = "experiment_metrics.json"
 FAMILY_NAMES = {int(label): config.TrackLabel(label).name.lower() for label in config.TrackLabel}
 CLASS_ORDER = [int(label) for label in config.TrackLabel]
+DATASET_CHOICES = ("auto", "bootstrap", "real")
 
 
 @dataclass(frozen=True)
 class RunSettings:
-    """What the harness runs: dataset size, seeds and training budgets."""
+    """What the harness runs: data source, dataset size, seeds and training budgets."""
 
     seeds: tuple[int, ...] = config.EXPERIMENT_SEEDS
     flights_per_cell: int = 1
@@ -80,6 +90,14 @@ class RunSettings:
     output_dir: Path | None = None
     plots: bool = True
     latency_updates: int = 40
+    dataset: str = "auto"
+    """``auto`` uses real ADS-B files when there are any, ``bootstrap`` always generates."""
+    raw_dir: Path | None = None
+    """Where the real-data folders are looked up (``data/raw`` by default)."""
+    attack_messages: int = 120
+    """Upper bound on the messages per simulated attack."""
+    label_map: tuple[tuple[int, str | None], ...] = ()
+    """Overrides of ``datasets.MENDELEY_LABELS`` as ``(label, family or None)``."""
 
 
 # ---------------------------------------------------------------------------
@@ -105,43 +123,105 @@ class SeedContext:
     binary: dict[str, np.ndarray]
     bounds: adversarial_lab.FeatureBounds
     scratch: Path
+    dataset_kind: str = "bootstrap"
+    gnss_batteries: dict[str, pd.DataFrame] = field(default_factory=dict)
+    """TEXBAT/OAKBAT tracking records by battery; empty without such extracts."""
 
 
-def build_context(seed: int, settings: RunSettings) -> SeedContext:
-    """Generate, attack, ingest, split and featurize one seed's dataset."""
+def label_mapping(settings: RunSettings) -> dict[int, config.AttackType | None]:
+    """The external label -> family table in force (the Mendeley default, overridden)."""
+    mapping = dict(datasets.MENDELEY_LABELS)
+    for code, family in settings.label_map:
+        if family is None or family.lower() in ("none", "excluded", ""):
+            mapping[code] = None
+            continue
+        match = next((member for member in config.AttackType if member.value == family.lower()), None)
+        if match is None:
+            raise ValueError(f"--label-map {code}={family}: no SkyShield family {family!r}; "
+                             f"choose from {[member.value for member in config.AttackType]} or 'excluded'")
+        mapping[code] = match
+    return mapping
+
+
+def dataset_kind(settings: RunSettings, real: datasets.RealData) -> str:
+    """``"real"`` when the flights come from the imported files, else ``"bootstrap"``."""
+    if settings.dataset not in DATASET_CHOICES:
+        raise ValueError(f"unknown dataset choice {settings.dataset!r}; choose from {list(DATASET_CHOICES)}")
+    if settings.dataset == "bootstrap":
+        return "bootstrap"
+    if real.has_adsb:
+        return "real"
+    if settings.dataset == "real":
+        root = real.inventory.root
+        raise ValueError(
+            f"--dataset real, but no ADS-B file was found under {root / 'opensky'} or {root / 'mendeley'}; "
+            "drop OpenSky or Mendeley exports there as CSV, JSON or Parquet"
+        )
+    return "bootstrap"
+
+
+def check_usable(real: datasets.RealData, settings: RunSettings) -> list[str]:
+    """Fail with every reason the imported flights cannot serve the experiments; return E6 warnings."""
+    stats = datasets.survey(real.adsb.clean, window_size=settings.window_size,
+                            min_track_messages=settings.min_track_messages)
+    fatal, warnings_ = datasets.usability(stats, attacks_per_family=settings.attacks_per_family)
+    if fatal:
+        raise ValueError("the real ADS-B import cannot support the experiments:\n  - " + "\n  - ".join(fatal))
+    return warnings_
+
+
+def build_context(seed: int, settings: RunSettings, real: datasets.RealData | None = None) -> SeedContext:
+    """Load, attack, ingest, split and featurize one seed's dataset."""
     config.set_global_seeds(seed)
-    sample = generator.generate(
-        generator.GeneratorConfig(seed=seed, flights_per_cell=settings.flights_per_cell, days=settings.days)
-    )
-    clean = ingestion.ingest(sample.adsb).frame
+    if real is None:
+        real = datasets.load(settings.raw_dir, label_mapping(settings))
+    kind = dataset_kind(settings, real)
+    if kind == "real":
+        clean = real.adsb.clean
+        # recorded flights have no GNSS twin: a simulated receiver gives the
+        # cross-source stream something to compare each reported position with
+        gnss_clean = datasets.gnss_reference(clean, seed)
+    else:
+        sample = generator.generate(
+            generator.GeneratorConfig(seed=seed, flights_per_cell=settings.flights_per_cell, days=settings.days)
+        )
+        clean = ingestion.ingest(sample.adsb).frame
+        gnss_clean = sample.gnss
+
+    # the four SkyShield families, simulated on whichever flights are used
     attacked = attack_simulator.simulate(
         clean,
         attack_simulator.AttackSettings(
             seed=seed,
             attacks_per_family=settings.attacks_per_family,
             min_track_messages=settings.min_track_messages,
+            attack_messages=settings.attack_messages,
         ),
     )
     frame = ingestion.ingest(attacked.frame).frame
+    if kind == "real" and len(real.adsb.attacked):
+        # the dataset's own injected rows ride along with their mapped families
+        frame = pd.concat([frame, real.adsb.attacked], ignore_index=True, sort=False)
 
-    gnss_frame = gnss_module.simulate_spoofing(sample.gnss, gnss_module.SpoofingSettings(seed=seed)).frame
+    gnss_frame = gnss_module.simulate_spoofing(gnss_clean, gnss_module.SpoofingSettings(seed=seed)).frame
     consistency = gnss_module.cross_source_consistency(frame, gnss_frame)
 
     scratch = Path(tempfile.mkdtemp(prefix=f"skyshield-e{seed}-"))
     window = features.WindowConfig(window_size=settings.window_size, stride=settings.stride)
     parts = load_strategy_splits(frame, config.SplitStrategy.FLIGHT, seed, scratch)
 
-    datasets = {name: features.build_windows(part, window) for name, part in parts.items()}
-    scaler = features.FeatureScaler.fit(datasets["train"])
-    scaled = {name: scaler.transform_tabular(dataset.tabular) for name, dataset in datasets.items()}
-    sequences = {name: scaler.transform_sequence(dataset.sequences) for name, dataset in datasets.items()}
-    labels = {name: dataset.tabular["label"].to_numpy() for name, dataset in datasets.items()}
-    binary = {name: baselines.binary_targets(labels[name]) for name in datasets}
+    datasets_by_split = {name: features.build_windows(part, window) for name, part in parts.items()}
+    scaler = features.FeatureScaler.fit(datasets_by_split["train"])
+    scaled = {name: scaler.transform_tabular(dataset.tabular) for name, dataset in datasets_by_split.items()}
+    sequences = {name: scaler.transform_sequence(dataset.sequences) for name, dataset in datasets_by_split.items()}
+    labels = {name: dataset.tabular["label"].to_numpy() for name, dataset in datasets_by_split.items()}
+    binary = {name: baselines.binary_targets(labels[name]) for name in datasets_by_split}
     bounds = adversarial_lab.FeatureBounds.from_clean(sequences["train"][labels["train"] == 0])
     return SeedContext(
         seed=seed, settings=settings, frame=frame, gnss_frame=gnss_frame, consistency=consistency,
-        window=window, datasets=datasets, scaler=scaler, scaled=scaled, sequences=sequences,
+        window=window, datasets=datasets_by_split, scaler=scaler, scaled=scaled, sequences=sequences,
         labels=labels, binary=binary, bounds=bounds, scratch=scratch,
+        dataset_kind=kind, gnss_batteries=real.gnss,
     )
 
 
@@ -383,7 +463,12 @@ def run_e6(context: SeedContext) -> dict:
 
     results = {"in_domain": in_domain}
     for strategy in (config.SplitStrategy.CROSS_REGION, config.SplitStrategy.CROSS_TIME):
-        parts = load_strategy_splits(context.frame, strategy, context.seed, context.scratch)
+        try:
+            parts = load_strategy_splits(context.frame, strategy, context.seed, context.scratch)
+        except ValueError as error:
+            # a capture too small to hold out whole regions or days: recorded, not fatal
+            results[strategy.value] = _skipped(E6_KEYS, str(error))
+            continue
         datasets = {name: features.build_windows(part, context.window) for name, part in parts.items()}
         reason = _guard(datasets["train"].tabular["label"].to_numpy(), f"{strategy.value} train")
         if reason is None and not baselines.binary_targets(datasets["test"].tabular["label"].to_numpy()).any():
@@ -549,11 +634,7 @@ def run_e8(context: SeedContext, models: dict, fusion) -> dict:
     )
 
 
-def run_gnss(context: SeedContext) -> dict:
-    """GNSS LOSO numbers ride along for the report (F5 scope)."""
-    loso = gnss_module.train_spoofing_detector(
-        context.gnss_frame, seed=context.seed, n_estimators=context.settings.loso_trees
-    )
+def _loso_summary(loso: gnss_module.LosoResult) -> dict:
     return {
         "roc_auc": loso.aggregate["mean_roc_auc"],
         "recall": loso.aggregate["mean_recall"],
@@ -561,6 +642,36 @@ def run_gnss(context: SeedContext) -> dict:
         "evaluable_folds": loso.aggregate["evaluable_folds"],
         "total_folds": loso.aggregate["total_folds"],
     }
+
+
+def run_gnss(context: SeedContext) -> dict:
+    """GNSS leave-one-scenario-out numbers ride along for the report (F5 scope).
+
+    With TEXBAT/OAKBAT extracts each battery is scored leave-one-scenario-out,
+    and a detector trained on one battery is applied unchanged to the other:
+    the cross-battery test the PRD asks for. Without them, the scenarios
+    simulated from clean records stand in.
+    """
+    settings = context.settings
+    if not context.gnss_batteries:
+        loso = gnss_module.train_spoofing_detector(
+            context.gnss_frame, seed=context.seed, n_estimators=settings.loso_trees
+        )
+        return {"source": config.DataSource.SIMULATED_CLEAN.value, "loso": {"simulated": _loso_summary(loso)}}
+
+    results: dict = {"source": config.DataSource.REAL_RECORDED.value, "loso": {}, "cross_battery": {}}
+    detectors: dict[str, gnss_module.GnssSpoofingDetector] = {}
+    for name, records in sorted(context.gnss_batteries.items()):
+        loso = gnss_module.train_spoofing_detector(records, seed=context.seed, n_estimators=settings.loso_trees)
+        results["loso"][name] = _loso_summary(loso)
+        detectors[name] = loso.detector
+    for trained_on in sorted(detectors):
+        for tested_on in sorted(detectors):
+            if trained_on != tested_on:
+                results["cross_battery"][f"{trained_on}_to_{tested_on}"] = detectors[trained_on].evaluate(
+                    context.gnss_batteries[tested_on]
+                )
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -791,11 +902,16 @@ def run(settings: RunSettings | None = None) -> dict:
     output_dir = Path(settings.output_dir) if settings.output_dir else config.DATA.artifacts
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    real = datasets.load(settings.raw_dir, label_mapping(settings))  # read and hashed once for every seed
+    kind = dataset_kind(settings, real)
+    e6_warnings = check_usable(real, settings) if kind == "real" else []
+    print(_data_summary(kind, real, e6_warnings), flush=True)
+
     per_seed: dict[str, dict] = {}
     fusion_last, components_last, models_last, context_last = None, None, None, None
     for position, seed in enumerate(settings.seeds, start=1):
         print(f"[seed {seed}] building dataset ({position}/{len(settings.seeds)}) ...", flush=True)
-        context = build_context(seed, settings)
+        context = build_context(seed, settings, real)
         context_last = context
 
         core = run_e1_e2_e9(context)
@@ -814,8 +930,11 @@ def run(settings: RunSettings | None = None) -> dict:
             "E5": e5, "E6": e6, "E7": e7, "E8": e8, "E9": core["E9"],
             "gnss_loso": gnss,
             "dataset": {
+                "adsb": kind,
                 "rows": int(len(context.frame)),
                 "aircraft": int(context.frame["icao24"].nunique()),
+                "rows_by_provenance": {str(key): int(value) for key, value in
+                                       context.frame[config.DATA_SOURCE_COLUMN].value_counts().items()},
                 "windows": {name: int(len(dataset)) for name, dataset in context.datasets.items()},
                 "attacked_test_windows": int(context.binary["test"].sum()),
             },
@@ -841,11 +960,14 @@ def run(settings: RunSettings | None = None) -> dict:
     }
     assert_coverage(experiments)
 
+    first = per_seed[str(settings.seeds[0])]["dataset"]
     results = {
         "banner": config.SAFETY_BANNER,
         "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "seeds": list(settings.seeds),
         "settings": {
+            "dataset": settings.dataset, "min_track_messages": settings.min_track_messages,
+            "attack_messages": settings.attack_messages,
             "flights_per_cell": settings.flights_per_cell, "days": settings.days,
             "attacks_per_family": settings.attacks_per_family, "window_size": settings.window_size,
             "stride": settings.stride, "ae_epochs": settings.ae_epochs, "clf_epochs": settings.clf_epochs,
@@ -854,6 +976,14 @@ def run(settings: RunSettings | None = None) -> dict:
         "environment": {
             "python": platform.python_version(), "numpy": np.__version__, "pandas": pd.__version__,
             "scikit-learn": SKLEARN_VERSION, "xgboost": XGBOOST_VERSION, "torch": TORCH_VERSION,
+        },
+        "dataset": {
+            **first,
+            "import": real.report(),
+            # external label -> SkyShield family in force; None = left out of the import
+            "label_map": {str(code): (family.value if family is not None else None)
+                          for code, family in label_mapping(settings).items()},
+            "e6_skipped": e6_warnings,
         },
         "fusion": fusion_last.weights() if fusion_last else None,
         "experiments": experiments,
@@ -867,6 +997,21 @@ def run(settings: RunSettings | None = None) -> dict:
             "E7": "Label-flip poisoning of attacked training windows, capped by availability; actual rates reported.",
             "E8": "Full single-track update: kinematics + window + physics + ML + fusion, one process.",
             "fusion": "The logistic weights are data-driven. On the bootstrap data the cross-source weight can come out negative: injected ADS-B aircraft have no GNSS record (score 0) while GNSS-spoofed benign rows score ~1 with label 0, so the component is anti-correlated with the window label. Expect it to turn positive on real ADS-B/GNSS-paired attack data.",
+            "data": (
+                "Recorded flights come from the imported files (rows_by_provenance tells recorded from simulated); "
+                "the four SkyShield families are simulated on them, and rows a dataset's authors injected keep "
+                "their mapped family. Recorded flights have no GNSS twin: a simulated receiver (simulated_clean) "
+                "gives the cross-source stream its reference."
+                if kind == "real" else
+                "Recorded-looking flights are the deterministic bootstrap sample (simulated_clean); every attack "
+                "row is simulated by the attack simulator or the adversarial lab."
+            ),
+            "gnss": (
+                "Leave-one-scenario-out per battery on imported TEXBAT/OAKBAT extracts; cross_battery applies a "
+                "detector trained on one battery, with its own threshold, to the other."
+                if context_last.gnss_batteries else
+                "Scenarios simulated from clean records stand in for TEXBAT/OAKBAT; no feature tables were imported."
+            ),
         },
     }
     metrics_path = output_dir / METRICS_FILE
@@ -879,12 +1024,53 @@ def run(settings: RunSettings | None = None) -> dict:
     return results
 
 
+def _data_summary(kind: str, real: datasets.RealData, e6_warnings: list[str]) -> str:
+    """One line telling the operator which bytes the run is built on."""
+    if kind == "real":
+        report = real.adsb.report
+        line = (f"[data] real ADS-B: {len(report['files'])} file(s), {report['recorded_rows']:,} recorded rows of "
+                f"{report['recorded_aircraft']} aircraft, {report['injected_rows']:,} rows injected by the dataset"
+                f"{f' ({report['injected_rows'] and ', '.join(f'{v} {k}' for k, v in report['injected_by_family'].items())})' if report['injected_rows'] else ''}")
+        if report["left_out_rows"]:
+            line += "; left out: " + ", ".join(f"{count} {reason}" for reason, count in report["left_out_rows"].items())
+    else:
+        line = "[data] bootstrap sample generated by scripts.generate_sample_data"
+    if real.gnss:
+        line += " | GNSS batteries: " + ", ".join(
+            f"{name} ({len(records):,} records)" for name, records in sorted(real.gnss.items())
+        )
+    for warning in e6_warnings:
+        line += f"\n[data] {warning}"
+    return line
+
+
+def _parse_label_map(values: list[str]) -> tuple[tuple[int, str | None], ...]:
+    parsed = []
+    for value in values:
+        label, separator, family = value.partition("=")
+        if not separator or not label.strip().isdigit() or not family.strip():
+            raise argparse.ArgumentTypeError(f"--label-map expects LABEL=FAMILY (for example 3=drift), got {value!r}")
+        family = family.strip().lower()
+        parsed.append((int(label), None if family in ("none", "excluded") else family))
+    return tuple(parsed)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Run experiments E1-E9 over multiple seeds.")
     parser.add_argument("--seeds", type=int, nargs="+", default=list(RunSettings.seeds))
     parser.add_argument("--flights-per-cell", type=int, default=RunSettings.flights_per_cell)
     parser.add_argument("--days", type=int, default=RunSettings.days)
     parser.add_argument("--attacks-per-family", type=int, default=RunSettings.attacks_per_family)
+    parser.add_argument("--min-track-messages", type=int, default=RunSettings.min_track_messages,
+                        help="aircraft below this many messages are not attacked (lower it for short real tracks)")
+    parser.add_argument("--attack-messages", type=int, default=RunSettings.attack_messages,
+                        help="upper bound on the messages per simulated attack")
+    parser.add_argument("--dataset", choices=DATASET_CHOICES, default=RunSettings.dataset,
+                        help="real ADS-B files under the raw directory when present (auto), always (real) or never (bootstrap)")
+    parser.add_argument("--raw-dir", default=None, help=f"directory holding opensky/, mendeley/, texbat/, oakbat/ "
+                                                        f"(default: {config.DATA.raw})")
+    parser.add_argument("--label-map", action="append", default=[], metavar="LABEL=FAMILY",
+                        help="map an external attack label to a SkyShield family (or 'excluded'); repeatable")
     parser.add_argument("--output", default=None, help=f"output directory (default: {config.DATA.artifacts})")
     parser.add_argument("--no-plots", action="store_true")
     args = parser.parse_args(argv)
@@ -892,6 +1078,9 @@ def main(argv=None) -> int:
     settings = RunSettings(
         seeds=tuple(args.seeds), flights_per_cell=args.flights_per_cell, days=args.days,
         attacks_per_family=args.attacks_per_family,
+        min_track_messages=args.min_track_messages, attack_messages=args.attack_messages,
+        dataset=args.dataset, raw_dir=Path(args.raw_dir) if args.raw_dir else None,
+        label_map=_parse_label_map(args.label_map),
         output_dir=Path(args.output) if args.output else None, plots=not args.no_plots,
     )
     run(settings)

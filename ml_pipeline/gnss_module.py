@@ -291,6 +291,20 @@ class GnssSpoofingDetector:
     def predict(self, records: pd.DataFrame, threshold: float | None = None) -> np.ndarray:
         return self.scores(records) >= (self.threshold if threshold is None else threshold)
 
+    def evaluate(self, records: pd.DataFrame) -> dict:
+        """Detection metrics on records the detector never saw.
+
+        The threshold is the detector's own, calibrated on its training
+        battery's clean scenarios, so the false-alarm rate is out of sample —
+        the honest number when a detector trained on one test battery is
+        applied to another.
+        """
+        for column in (IS_SPOOFED_COLUMN, self.scenario_column, *self.features):
+            if column not in records.columns:
+                raise ValueError(f"records lack the column {column!r}")
+        targets = records[IS_SPOOFED_COLUMN].astype("bool").to_numpy()
+        return _fold_metrics(targets, self.scores(records), self.threshold)
+
     def save(self, path: Path | str) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)

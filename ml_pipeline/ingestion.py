@@ -193,21 +193,26 @@ def _as_float(series: pd.Series, column: str, coerced: Counter) -> pd.Series:
     return values.where(~invalid)
 
 
-def _as_utc_timestamp(series: pd.Series) -> pd.Series:
+def utc_timestamps(series: pd.Series) -> pd.Series:
     """Timestamps as timezone-aware UTC datetimes; unparseable values become NaT.
 
-    Numbers are epoch seconds, or epoch milliseconds from 1e11 upwards. Naive
-    datetimes are taken as UTC.
+    Numbers are epoch seconds, milliseconds from 1e11 upwards (browser and
+    database exports), microseconds from 1e14 upwards (OpenSky's database) or
+    nanoseconds from 1e17 upwards (a pandas column saved as integers). The unit
+    is chosen by magnitude and handed to pandas as such — integers are never
+    divided, so an epoch converts exactly. Naive datetimes are taken as UTC.
     """
     if pd.api.types.is_datetime64_any_dtype(series):
         if series.dt.tz is None:
             return series.dt.tz_localize("UTC").astype("datetime64[ns, UTC]")
         return series.dt.tz_convert("UTC").astype("datetime64[ns, UTC]")
     if pd.api.types.is_numeric_dtype(series):
-        values = series.astype("float64")
-        in_milliseconds = values.abs() >= 1e11
-        seconds = values.where(~in_milliseconds, values / 1000.0)
-        return pd.to_datetime(seconds, unit="s", utc=True, errors="coerce").astype("datetime64[ns, UTC]")
+        values = series.to_numpy()
+        finite = values[np.isfinite(values)] if len(values) else values
+        magnitude = float(np.abs(finite).max()) if len(finite) else 0.0
+        unit = next(name for limit, name in ((1e11, "s"), (1e14, "ms"), (1e17, "us"), (np.inf, "ns")) if magnitude < limit)
+        return pd.Series(pd.to_datetime(values, unit=unit, utc=True, errors="coerce"), index=series.index).astype(
+            "datetime64[ns, UTC]")
     return pd.to_datetime(series, utc=True, format="mixed", errors="coerce").astype("datetime64[ns, UTC]")
 
 
@@ -250,7 +255,7 @@ def _validate_rows(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series, Counte
     identity = frame["icao24"].astype("str").str.strip().str.lower()
     identity_ok = identity.str.fullmatch(config.ICAO24_PATTERN).fillna(False).astype(bool)
 
-    timestamps = _as_utc_timestamp(frame["timestamp"])
+    timestamps = utc_timestamps(frame["timestamp"])
     numeric = {
         column: _as_float(frame[column], column, coerced)
         for column in ("latitude", "longitude", *OPTIONAL_NUMERIC_COLUMNS)

@@ -1,0 +1,40 @@
+# What `docker build` may send to the daemon. Everything here is either
+# rebuilt inside the image, kept out of a public repository anyway, or a
+# local-only file that must never enter an image (secrets, the PRD, data).
+
+# version control and editors
+.git
+.gitignore
+.gitattributes
+.idea
+.vscode
+.DS_Store
+
+# local environments and caches
+.venv
+venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# secrets and configuration: the image is configured through environment variables
+.env
+.env.*
+!.env.example
+
+# data, models and the alert store live in volumes, never in layers
+data
+*.db
+*.db-journal
+*.joblib
+*.pt
+*.pth
+
+# documents are not needed at run time
+*.pdf
+README.md
+
+# Dockerfile, docker-compose.yml and .dockerignore are not listed on purpose:
+# the test suite ships in the image and verifies the build contract from them.

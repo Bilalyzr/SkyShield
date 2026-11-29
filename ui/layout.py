@@ -174,6 +174,7 @@ def add_theme() -> None:
         @keyframes sky-ping {{ 0% {{ transform: scale(.65); opacity: .95; }} 100% {{ transform: scale(1.5); opacity: 0; }} }}
         .sky-alert-row {{ border-left: 3px solid var(--sky-border); transition: background .15s; cursor: pointer; }}
         .sky-alert-row:hover {{ background: var(--sky-alt); }}
+        .sky-alert-row.sky-selected {{ background: var(--sky-alt); }}
         .sky-clickable {{ cursor: pointer; }}
         .sky-clickable:hover {{ background: var(--sky-alt); }}
         .sky-fab {{ background: var(--sky-panel) !important; color: var(--sky-text) !important; border: 1px solid var(--sky-border); }}

@@ -386,6 +386,60 @@ def test_painters_follow_replay_traffic():
     asyncio.run(scenario())
 
 
+def alert_rows(client: Client) -> list:
+    return [element for element in client.layout.descendants() if "sky-alert-row" in element.classes]
+
+
+def row_identity(row) -> str:
+    return next(label.text for label in row.descendants() if "sky-mono" in label.classes)
+
+
+def test_alert_feed_keeps_its_rows_while_alerts_stream_in():
+    """A click in flight must land on the row it was aimed at, so rows are never torn down."""
+    async def scenario():
+        client, state = build_page()
+        with client:
+            state.accept(alert_event("41a992", 70.0))
+            layout.repaint("events")
+        first = alert_rows(client)
+        assert len(first) == 1 and row_identity(first[0]) == "41A992" and first[0].style["order"] == "0"
+
+        # a more severe alert on another aircraft: it ranks first, the existing row is only re-ranked
+        with client:
+            state.accept(alert_event("2147c9", 90.0))
+            layout.repaint("events")
+            layout.repaint("events")
+        rows = {row_identity(row): row for row in alert_rows(client)}
+        assert len(rows) == 2 and rows["41A992"] is first[0]
+        assert (rows["2147C9"].style["order"], rows["41A992"].style["order"]) == ("0", "1")
+
+        # the selection highlight follows the selection without rebuilding anything
+        with client:
+            state.select("41a992")
+            layout.repaint("action")
+        rows = {row_identity(row): row for row in alert_rows(client)}
+        assert rows["41A992"] is first[0] and "sky-selected" in rows["41A992"].classes
+        assert "sky-selected" not in rows["2147C9"].classes
+
+        # a filter hides rows instead of deleting them; dropping the filter brings the same row back
+        with client:
+            state.severity_filter.remove("high")
+            layout.repaint("action")
+        assert rows["41A992"].visible is False and rows["2147C9"].visible is True
+        with client:
+            state.severity_filter.add("high")
+            layout.repaint("action")
+        assert rows["41A992"].visible is True and "sky-selected" in rows["41A992"].classes
+
+        # reset removes every row
+        with client:
+            state.reset()
+            layout.repaint("action")
+        assert alert_rows(client) == []
+
+    asyncio.run(scenario())
+
+
 def airspace_selected(client: Client) -> int:
     return sum(1 for painted in client.sky_airspace.painted.values() if painted["selected"])
 
