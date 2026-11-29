@@ -32,3 +32,8 @@ data/**
 *.joblib
 *.db
 *.db-journal
+
+# Frontend dependencies & build artifacts
+node_modules/
+frontend/dist/
+*.tsbuildinfo

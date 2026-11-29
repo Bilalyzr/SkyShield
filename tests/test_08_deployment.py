@@ -111,8 +111,8 @@ def test_docker_commands_go_through_compose(monkeypatch):
     assert run_all.main(["--docker", "down"]) == 0
 
     assert recorder.commands == [
-        ["docker", "compose", "run", "--rm", "skyshield", "python", "scripts/run_all.py", "bootstrap"],
-        ["docker", "compose", "run", "--rm", "skyshield", "python", "scripts/run_all.py", "test", "-p", "no:cacheprovider", "-q"],
+        ["docker", "compose", "run", "--rm", "backend", "python", "scripts/run_all.py", "bootstrap"],
+        ["docker", "compose", "run", "--rm", "backend", "python", "scripts/run_all.py", "test", "-p", "no:cacheprovider", "-q"],
         ["docker", "compose", "up", "--build", "-d"],
         ["docker", "compose", "down"],
     ]
@@ -174,17 +174,21 @@ def test_running_as_a_program_gives_the_server_one_inference_thread():
 def test_the_compose_stack_publishes_one_port_and_keeps_state_on_mounts():
     stack = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
 
-    assert set(stack["services"]) == {"skyshield"}
-    service = stack["services"]["skyshield"]
-    assert service["ports"] == ["${SKYSHIELD_BIND:-127.0.0.1}:${SKYSHIELD_PORT:-8000}:8000"]
+    assert set(stack["services"]) == {"backend", "frontend"}
+    backend = stack["services"]["backend"]
+    assert backend["ports"] == ["${SKYSHIELD_BIND:-127.0.0.1}:${SKYSHIELD_PORT:-8000}:8000"]
     # short syntax "source:target": the data directory is a bind mount, the database a named volume
-    mounts = {target: source for source, target in (mount.split(":", 1) for mount in service["volumes"])}
+    mounts = {target: source for source, target in (mount.split(":", 1) for mount in backend["volumes"])}
     assert mounts == {"/app/data": "./data", "/var/lib/skyshield": "skyshield-state"}
-    assert service["environment"]["SKYSHIELD_DATABASE_URL"] == "sqlite:////var/lib/skyshield/skyshield.db"
-    assert service["environment"]["SKYSHIELD_HOST"] == "0.0.0.0"
-    assert service["read_only"] is True and service["security_opt"] == ["no-new-privileges:true"]
-    assert service["healthcheck"]["test"][0] == "CMD" and "/api/v1/health" in service["healthcheck"]["test"][-1]
+    assert backend["environment"]["SKYSHIELD_DATABASE_URL"] == "sqlite:////var/lib/skyshield/skyshield.db"
+    assert backend["environment"]["SKYSHIELD_HOST"] == "0.0.0.0"
+    assert backend["read_only"] is True and backend["security_opt"] == ["no-new-privileges:true"]
+    assert backend["healthcheck"]["test"][0] == "CMD" and "/api/v1/health" in backend["healthcheck"]["test"][-1]
     assert "skyshield-state" in stack["volumes"]
+
+    frontend = stack["services"]["frontend"]
+    assert frontend["ports"] == ["${SKYSHIELD_FRONTEND_BIND:-127.0.0.1}:${SKYSHIELD_FRONTEND_PORT:-3000}:80"]
+    assert frontend["depends_on"] == {"backend": {"condition": "service_healthy"}}
 
 
 def test_the_image_runs_unprivileged_without_build_tools_or_repository_secrets():
@@ -213,7 +217,7 @@ def healthcheck_codes():
     """The healthcheck's Python code as the Dockerfile and the compose file state it."""
     dockerfile = (REPO / "Dockerfile").read_text(encoding="utf-8")
     in_dockerfile = re.search(r'HEALTHCHECK .*?CMD \["python", "-c", "(.*?)"\]', dockerfile, re.S).group(1)
-    in_compose = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["services"]["skyshield"]["healthcheck"]["test"]
+    in_compose = yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))["services"]["backend"]["healthcheck"]["test"]
     assert in_compose[:3] == ["CMD", "python", "-c"]
     return {"Dockerfile": in_dockerfile, "docker-compose.yml": in_compose[3]}
 

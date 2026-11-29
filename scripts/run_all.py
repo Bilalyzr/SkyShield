@@ -147,7 +147,7 @@ def run_docker(name: str, extra: list[str]) -> int:
     else:
         # a one-off container with the service's mounts; `-p no:cacheprovider` because
         # the image's root filesystem is read-only
-        command = _compose("run", "--rm", "skyshield", "python", "scripts/run_all.py", name,
+        command = _compose("run", "--rm", "backend", "python", "scripts/run_all.py", name,
                            *(extra if name != "test" else ["-p", "no:cacheprovider", *extra]))
     print(f"==> {' '.join(command)}", flush=True)
     return subprocess.run(command, cwd=ROOT).returncode

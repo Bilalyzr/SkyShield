@@ -1,35 +1,32 @@
-# SkyShield — one service, one port.
+# SkyShield — FastAPI ML backend + React ATC Console (Nginx reverse proxy).
 #
-#     docker compose up --build          # http://127.0.0.1:8000/  (API docs: /docs)
+#     docker compose up --build          # React UI: http://127.0.0.1:3000/  |  API docs: http://127.0.0.1:8000/docs
 #     docker compose down                # stop; the volumes and ./data are kept
 #
-# The container downloads nothing at run time. The only outward request the
-# console makes is for the map's basemap tiles; without a network the map falls
-# back to its dark grid and everything else works.
+# Everything needed at run time is installed at image build time. The only outward
+# request the console makes is for CartoDB Dark Matter basemap tiles; without
+# external network access the map falls back to its dark radar grid & range rings.
 #
-# Two mounts keep state across `docker compose down` and image rebuilds:
+# Two mounts keep backend state across `docker compose down` and image rebuilds:
 #   - ./data           models, experiment artifacts, sample and real datasets
-#                      (a bind mount: what the host pipeline writes is what the
-#                      container serves, and files dropped into data/raw/ appear)
-#   - skyshield-state  the SQLite alert store (a named volume: POSIX file
-#                      locking, independent of how the host mounts directories)
+#   - skyshield-state  the SQLite alert store (named volume for POSIX locking)
 #
 # Variables (shell or a .env file next to this file):
-#   SKYSHIELD_BIND    host interface to publish port 8000 on; 127.0.0.1 by
-#                     default, so the non-operational prototype is not
-#                     reachable from the network. Use 0.0.0.0 for a LAN demo.
-#   SKYSHIELD_PORT    host port (container port stays 8000).
-#   SKYSHIELD_LOG_LEVEL   DEBUG, INFO (default), WARNING or ERROR
+#   SKYSHIELD_BIND            host interface for backend port 8000 (default 127.0.0.1)
+#   SKYSHIELD_PORT            host port for backend (default 8000)
+#   SKYSHIELD_FRONTEND_BIND   host interface for frontend port 3000 (default 127.0.0.1)
+#   SKYSHIELD_FRONTEND_PORT   host port for frontend (default 3000; maps to Nginx :80)
+#   SKYSHIELD_LOG_LEVEL       DEBUG, INFO (default), WARNING or ERROR
 
 name: skyshield
 
 services:
-  skyshield:
+  backend:
     build:
       context: .
       dockerfile: Dockerfile
     image: skyshield:local
-    container_name: skyshield
+    container_name: skyshield-backend
     init: true
     restart: unless-stopped
     ports:
@@ -60,6 +57,25 @@ services:
       # the first start of an empty data directory bootstraps the serving models
       start_period: 180s
       retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: skyshield-frontend:local
+    container_name: skyshield-frontend
+    init: true
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${SKYSHIELD_FRONTEND_BIND:-127.0.0.1}:${SKYSHIELD_FRONTEND_PORT:-3000}:80"
     logging:
       driver: json-file
       options:

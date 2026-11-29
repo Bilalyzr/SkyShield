@@ -18,13 +18,14 @@ models, and surfaces explainable alerts in an operator console.
 
 The project follows the SkyShield Product Requirements Document (PRD) v1.1.
 Every requirement, research question and experiment listed below comes from it.
-The stack is 100% Python: there is no Node.js, npm or JavaScript build step.
+The backend and ML pipeline are 100% Python, paired with a React + TypeScript
+ATC & Aviation SOC console in `frontend/` (and the legacy NiceGUI console in `ui/`).
 
 > [!TIP]
-> **See it running in two commands** (from the repository root, dependencies
-> installed): `python scripts/run_all.py bootstrap` then
-> `python scripts/run_all.py serve`, and open <http://127.0.0.1:8000/>. With
-> Docker it is one command: `docker compose up --build`. The
+> **See it running locally** (Terminal 1: `uvicorn backend.main:app --reload`,
+> Terminal 2: `cd frontend && npm run dev`, then open <http://127.0.0.1:5173/>),
+> or launch the full stack in **one command with Docker**:
+> `docker compose up --build` and open <http://127.0.0.1:3000/>. The
 > [Quickstart](#quickstart) has both paths step by step.
 
 ## How it works
@@ -56,8 +57,9 @@ pipeline ingests telemetry and streams explainable alerts to the console.
                  5. SHAP engine         6. alert persistence (SQLite + Parquet)
                                       |
                    7. FastAPI REST and WebSocket API
-                                      v
-                   8. NiceGUI operator console (map, alerts, robustness lab)
+                                      |
+                   8. React + TypeScript ATC & Aviation SOC console
+                      (live radar, SHAP inspector, threat log, E1-E9 lab)
 ```
 
 ## Repository layout
@@ -89,7 +91,12 @@ the checkout, so there is nothing to install besides the dependencies.
 │   ├── models.py         ReplaySession, Alert and TrackPoint schema
 │   ├── inference_service.py  Load-once detectors; bootstraps itself on first run
 │   └── replay_manager.py Async replay with live attack injection and in-process listeners
-├── ui/                   NiceGUI operator console, mounted onto the FastAPI app
+├── frontend/             React + TypeScript ATC & Aviation SOC Command Console
+│   ├── src/              RadarView, InspectorDrawer, ThreatLogView, RobustnessLabView
+│   ├── Dockerfile        Multi-stage Node Vite build -> Nginx reverse proxy
+│   ├── nginx.conf        Serves static UI + proxies /api/ and /ws/ to backend:8000
+│   └── vite.config.ts    Dev server on :5173 with /api and /ws proxy to :8000
+├── ui/                   Legacy NiceGUI operator console (kept for test_07 compatibility)
 │   ├── console.py        The page: header, disclaimer banner, three tabs
 │   ├── layout.py         Theme, per-client state, repaint pipeline, in-process API client
 │   ├── map_view.py       Live Airspace Monitor: dark Leaflet map, controls, injector, alert feed
@@ -103,8 +110,8 @@ the checkout, so there is nothing to install besides the dependencies.
 │   └── verify_console.py        Drives the console in a real Chromium (Playwright)
 ├── tests/                Seven-layer pytest suite (test_01-07), its deployment contract (test_08), fixtures and builders
 ├── data/                 raw/, processed/, models/, artifacts/ and the alert store (never committed)
-├── Dockerfile            Multi-stage image: FastAPI + NiceGUI in one process on port 8000
-├── docker-compose.yml    One service; mounts ./data and a named volume for the database
+├── Dockerfile            Multi-stage Python backend image: FastAPI on port 8000
+├── docker-compose.yml    Runs backend (FastAPI :8000) + frontend (React/Nginx :3000)
 ├── .dockerignore
 ├── requirements.txt          Pinned dependencies
 ├── requirements-verify.txt   requirements.txt plus Playwright, for verify_console.py only
@@ -452,16 +459,17 @@ evasion attempt itself creates the mismatch a defender can see).
 
 ## Operator console
 
-The console is NiceGUI mounted straight onto the FastAPI app
-(`ui.run_with(app, title="SkyShield Airspace Integrity Console", dark=True)`).
-The disclaimer banner sits directly under the header on every tab. Three
-tabs, one page:
+The primary operator console is a dark-tactical **React + TypeScript** ATC &
+Aviation SOC workstation in `frontend/` (served via Vite in dev on `:5173` or
+Nginx in Docker on `:3000`, proxying `/api/` and `/ws/` to FastAPI on `:8000`).
+A legacy NiceGUI console also remains mounted on FastAPI (`ui/`) for `test_07`.
 
-| Tab | What it shows |
-| --- | ------------- |
-| **Live Airspace Monitor** | A full-height dark Leaflet map (key-free Esri dark basemap, a radar grid underneath if tiles are unavailable) with heading-aware aircraft markers, trails that change colour with the risk (emerald, amber, red), provenance badges in each tooltip, floating Replay Controls (Start / Pause / Reset / Speed), the Live Demo Attack Injector (Ghost, Drift, Replay, ICAO Spoof, PGD; a short drift trips the physics rules within seconds) and the right-hand Live Alert Feed with severity badges and severity / provenance filters. |
-| **Track & SHAP Inspector** | Click a marker or an alert row: a non-modal slide-over drawer with the risk gauge, confidence and provenance badges, the fusion breakdown (ML anomaly vs physics vs cross-source), the triggered physics rules as red cards, an altitude / ground speed / risk timeline and the top-5 SHAP drivers. It follows the replay while open. The tab itself lists every aircraft and alert of the session. |
-| **Robustness Lab** | Headline tiles and eight interactive charts for E1–E9 (detector comparison, RQ1–RQ5, attack-family recall, CPU latency), the summary table and an **Export summary CSV** button. It reads `data/artifacts/experiment_metrics.json`; run `python -m scripts.run_experiments` first if the view says so. |
+| View | What it shows |
+| ---- | ------------- |
+| **1. Airspace Radar** | Full-viewport dark Leaflet map (`CartoDB Dark Matter`) with toggleable Range Rings & Azimuth Grid, smooth in-place rotated SVG aircraft markers (`<35` emerald, `35–69` amber, `>=70` crimson), fading trails, toggleable ATC data blocks (`ICAO24 · FLxxx · xxxKT`), provenance badges, floating Replay Controls (`Start / Pause / Resume / Stop / 1x–10x`), collapsible Demo Attack Injector (`Ghost`, `Drift`, `Replay`, `ICAO Spoofing`, `PGD`), and Live Threat Feed. |
+| **Track & SHAP Inspector** | Click any aircraft marker or alert: non-modal slide-over drawer with a camera **Follow** lock toggle, circular Risk Gauge (0–100), Fusion Evidence breakdown (ML vs Physics vs Cross-Source), glowing Physics Rule Violations, `recharts` telemetry & risk timeline, and Top-5 SHAP Feature Attribution bars. |
+| **2. Threat & Alert Log** | Searchable, filterable SOC triage table of persisted `/api/v1/alerts` with severity/family/provenance filters, one-click SHAP inspection, and CSV export. |
+| **3. Robustness Lab (E1–E9)** | Recharts visualizations covering E1–E9 & RQ1–RQ5 from `data/artifacts/experiment_metrics.json`; run `python -m scripts.run_experiments` first if the view prompts to generate metrics. |
 
 A five-minute demo: press **Start**; click a marker to open the inspector;
 pick a target and fire **Position Drift** (Short) in the injector and watch the
@@ -526,7 +534,9 @@ The simulated-user tests start the real application object,
 Two roads to the same screen. You need either a 64-bit Python 3.11, 3.12 or
 3.13 interpreter, or Docker with the Compose plugin, and nothing else.
 
-### With a local Python environment
+### With a local Python + React environment
+
+1. **Terminal 1 — FastAPI backend (`http://127.0.0.1:8000`):**
 
 ```bash
 python -m venv .venv
@@ -535,8 +545,18 @@ source .venv/bin/activate            # macOS or Linux
 
 python -m pip install -r requirements.txt
 python scripts/run_all.py bootstrap  # sample data -> dataset -> splits -> features -> serving models
-python scripts/run_all.py serve      # then open http://127.0.0.1:8000/
+uvicorn backend.main:app --reload    # or: python scripts/run_all.py serve
 ```
+
+2. **Terminal 2 — React ATC Console (`http://127.0.0.1:5173`):**
+
+```bash
+cd frontend
+npm install                          # once
+npm run dev
+```
+
+Open <http://127.0.0.1:5173/> in your browser (Vite automatically proxies `/api` and `/ws` to `http://127.0.0.1:8000`).
 
 `scripts/run_all.py` is the one entry point for the whole project. Every
 command runs real pipeline modules with the current interpreter and stops at
@@ -584,16 +604,15 @@ choice for day-to-day work.
 docker compose up --build
 ```
 
-The first build takes a few minutes: it installs every pinned dependency into
-a virtual environment inside the image. Then open <http://127.0.0.1:8000/>
-for the console, <http://127.0.0.1:8000/docs> for the API reference and
-<http://127.0.0.1:8000/api/v1/health> for the health check. One container,
-one port:
+The first build installs pinned Python and Node dependencies at build time and
+packages both services:
+- **React ATC & Aviation SOC Console (Nginx):** <http://127.0.0.1:3000/> (proxies `/api/` and `/ws/` with WebSocket Upgrade headers to `backend:8000`)
+- **FastAPI Backend & API Docs:** <http://127.0.0.1:8000/docs> and <http://127.0.0.1:8000/api/v1/health>
 
-- **Offline at run time.** Everything the server needs is installed at build
-  time, so a started container downloads nothing. The only outward request the
-  console makes is for the map's basemap tiles; without a network the map
-  falls back to its dark grid and everything else works.
+- **Offline at run time.** Everything both containers need is installed at build
+  time, so a started stack downloads nothing. The only outward request the
+  console makes is for CartoDB Dark Matter basemap tiles; without network access
+  the map falls back to its dark radar grid & range rings and everything else works.
 - **`./data` is a bind mount** at `/app/data`: what the host pipeline wrote is
   what the container serves, and files dropped into `data/raw/` appear inside.
   With no serving models there, the first start trains them (about 15 s); the
@@ -601,17 +620,17 @@ one port:
 - **The alert store survives.** The SQLite database lives on the named volume
   `skyshield-state`, so alerts, track points and replay history are kept
   across `docker compose down` and image rebuilds.
-- **Locked down.** The container runs as an unprivileged user (uid 10001) on a
-  read-only root filesystem with every Linux capability dropped, and reports
-  healthy only when `/api/v1/health` answers 200.
+- **Locked down.** The `backend` container runs as an unprivileged user (uid 10001) on a
+  read-only root filesystem with every Linux capability dropped, and `frontend`
+  waits until `backend`'s `/api/v1/health` check reports healthy.
 
 ```bash
-docker compose logs -f skyshield                                         # follow the server log
+docker compose logs -f backend frontend                                  # follow logs
 docker compose down                                                      # stop; ./data and the volume are kept
-docker compose run --rm skyshield python scripts/run_all.py test         # the suite, inside the image
-docker compose run --rm skyshield python scripts/run_all.py bootstrap    # bootstrap into ./data, inside the image
-docker compose run --rm skyshield python scripts/run_all.py experiments  # experiments, inside the image
-docker compose run --rm skyshield python -m ml_pipeline.datasets         # survey data/raw, inside the image
+docker compose run --rm backend python scripts/run_all.py test           # the suite, inside the image
+docker compose run --rm backend python scripts/run_all.py bootstrap      # bootstrap into ./data, inside the image
+docker compose run --rm backend python scripts/run_all.py experiments    # experiments, inside the image
+docker compose run --rm backend python -m ml_pipeline.datasets           # survey data/raw, inside the image
 ```
 
 `python scripts/run_all.py --docker <command>` runs the same through the
@@ -621,11 +640,13 @@ bootstrap`, `experiments` and `test` start the one-off containers above.
 
 Variables, from the shell or from a `.env` file next to `docker-compose.yml`:
 
-| Variable              | Default    | Purpose                                                                                              |
-| --------------------- | ---------- | ---------------------------------------------------------------------------------------------------- |
-| `SKYSHIELD_BIND`      | `127.0.0.1`| Host interface to publish port 8000 on. The non-operational prototype stays unreachable from the network unless this is `0.0.0.0`. |
-| `SKYSHIELD_PORT`      | `8000`     | Host port; the container's own port stays 8000.                                                      |
-| `SKYSHIELD_LOG_LEVEL` | `INFO`     | `DEBUG`, `INFO`, `WARNING` or `ERROR`.                                                               |
+| Variable                   | Default     | Purpose                                                                                              |
+| -------------------------- | ----------- | ---------------------------------------------------------------------------------------------------- |
+| `SKYSHIELD_BIND`           | `127.0.0.1` | Host interface to publish backend port 8000 on.                                                      |
+| `SKYSHIELD_PORT`           | `8000`      | Host port for the FastAPI backend; container port stays 8000.                                        |
+| `SKYSHIELD_FRONTEND_BIND`  | `127.0.0.1` | Host interface to publish React/Nginx port 3000 on.                                                  |
+| `SKYSHIELD_FRONTEND_PORT`  | `3000`      | Host port for the React ATC Console; Nginx container port stays 80.                                  |
+| `SKYSHIELD_LOG_LEVEL`      | `INFO`      | `DEBUG`, `INFO`, `WARNING` or `ERROR`.                                                               |
 
 Port 8000 taken? `SKYSHIELD_PORT=8001 docker compose up --build`
 (PowerShell: `$env:SKYSHIELD_PORT = 8001` first).

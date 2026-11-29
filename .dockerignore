@@ -13,6 +13,8 @@
 # local environments and caches
 .venv
 venv
+frontend/node_modules
+frontend/dist
 **/__pycache__
 **/*.pyc
 .pytest_cache
