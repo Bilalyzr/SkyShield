@@ -80,6 +80,29 @@ const ATTACK_OPTIONS: { value: AttackFamily; label: string; desc: string }[] = [
   { value: "pgd", label: "PGD Adversarial", desc: "Perturbs velocity/heading vs LSTM" },
 ];
 
+const ESRI_DARK_BASE =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}";
+const ESRI_DARK_LABELS =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}";
+const ESRI_ATTRIBUTION =
+  "Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ, HERE, Garmin, USGS";
+
+function pickPrimaryCluster(list: LiveAircraft[]): LiveAircraft[] {
+  if (list.length <= 1) return list;
+  // Group tracks within 6 degrees of each anchor and pick the largest cluster
+  let bestCluster: LiveAircraft[] = [list[0]];
+  for (const anchor of list) {
+    const cluster = list.filter(
+      (a) =>
+        Math.abs(a.latitude - anchor.latitude) <= 6.0 &&
+        Math.abs(a.longitude - anchor.longitude) <= 6.0
+    );
+    if (cluster.length > bestCluster.length) {
+      bestCluster = cluster;
+    }
+  }
+  return bestCluster;
+}
 const RANGE_RINGS_NM = [25, 50, 100, 150];
 const NM_TO_METERS = 1852;
 
@@ -214,13 +237,14 @@ const MapController: React.FC<{
     }
   }, [flyTarget, map]);
 
-  // Fit bounds exactly once when the very first aircraft arrive
+  // Fit bounds once to the densest regional sector when the first aircraft arrive
   useEffect(() => {
     const list = Object.values(aircraft);
     if (!hasAutoFittedRef.current && list.length > 0) {
-      const bounds = L.latLngBounds(list.map((a) => [a.latitude, a.longitude]));
+      const cluster = pickPrimaryCluster(list);
+      const bounds = L.latLngBounds(cluster.map((a) => [a.latitude, a.longitude]));
       if (bounds.isValid()) {
-        map.fitBounds(bounds, { padding: [90, 90], maxZoom: 9 });
+        map.fitBounds(bounds, { padding: [110, 110], maxZoom: 8 });
         hasAutoFittedRef.current = true;
       }
     }
@@ -279,15 +303,16 @@ export const RadarView: React.FC<RadarViewProps> = ({
 
   const aircraftList = useMemo(() => Object.values(aircraft), [aircraft]);
 
-  // Keep radar range rings anchored steadily to initial centroid (or selected aircraft when following)
+  // Keep radar range rings anchored to the primary sector centroid (or selected aircraft when following)
   const sectorCenterRef = useRef<[number, number]>([51.2, 0.0]);
   const radarCenter = useMemo<[number, number]>(() => {
     if (followSelected && selectedIcao && aircraft[selectedIcao]) {
       return [aircraft[selectedIcao].latitude, aircraft[selectedIcao].longitude];
     }
     if (aircraftList.length > 0 && sectorCenterRef.current[0] === 51.2 && sectorCenterRef.current[1] === 0.0) {
-      const avgLat = aircraftList.reduce((s, a) => s + a.latitude, 0) / aircraftList.length;
-      const avgLon = aircraftList.reduce((s, a) => s + a.longitude, 0) / aircraftList.length;
+      const cluster = pickPrimaryCluster(aircraftList);
+      const avgLat = cluster.reduce((s, a) => s + a.latitude, 0) / cluster.length;
+      const avgLon = cluster.reduce((s, a) => s + a.longitude, 0) / cluster.length;
       sectorCenterRef.current = [avgLat, avgLon];
     }
     if (aircraftList.length === 0) {
@@ -380,8 +405,16 @@ export const RadarView: React.FC<RadarViewProps> = ({
         className="h-full w-full z-0"
       >
         <TileLayer
-          attribution='&copy; <a href="https://carto.com/">CARTO</a>'
-          url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+          attribution={ESRI_ATTRIBUTION}
+          url={ESRI_DARK_BASE}
+          maxNativeZoom={16}
+          maxZoom={18}
+        />
+        <TileLayer
+          url={ESRI_DARK_LABELS}
+          maxNativeZoom={16}
+          maxZoom={18}
+          opacity={0.75}
         />
         <MapController
           flyTarget={flyTarget}

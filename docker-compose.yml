@@ -4,7 +4,7 @@
 #     docker compose down                # stop; the volumes and ./data are kept
 #
 # Everything needed at run time is installed at image build time. The only outward
-# request the console makes is for CartoDB Dark Matter basemap tiles; without
+# request the console makes is for Esri World Dark Gray Canvas basemap tiles; without
 # external network access the map falls back to its dark radar grid & range rings.
 #
 # Two mounts keep backend state across `docker compose down` and image rebuilds:

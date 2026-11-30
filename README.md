@@ -466,7 +466,7 @@ A legacy NiceGUI console also remains mounted on FastAPI (`ui/`) for `test_07`.
 
 | View | What it shows |
 | ---- | ------------- |
-| **1. Airspace Radar** | Full-viewport dark Leaflet map (`CartoDB Dark Matter`) with toggleable Range Rings & Azimuth Grid, smooth in-place rotated SVG aircraft markers (`<35` emerald, `35–69` amber, `>=70` crimson), fading trails, toggleable ATC data blocks (`ICAO24 · FLxxx · xxxKT`), provenance badges, floating Replay Controls (`Start / Pause / Resume / Stop / 1x–10x`), collapsible Demo Attack Injector (`Ghost`, `Drift`, `Replay`, `ICAO Spoofing`, `PGD`), and Live Threat Feed. |
+| **1. Airspace Radar** | Full-viewport dark Leaflet map (`Esri World Dark Gray Canvas`, key-free) with toggleable Range Rings & Azimuth Grid, smooth in-place rotated SVG aircraft markers (`<35` emerald, `35–69` amber, `>=70` crimson), fading trails, toggleable ATC data blocks (`ICAO24 · FLxxx · xxxKT`), provenance badges, floating Replay Controls (`Start / Pause / Resume / Stop / 1x–10x`), collapsible Demo Attack Injector (`Ghost`, `Drift`, `Replay`, `ICAO Spoofing`, `PGD`), and Live Threat Feed. |
 | **Track & SHAP Inspector** | Click any aircraft marker or alert: non-modal slide-over drawer with a camera **Follow** lock toggle, circular Risk Gauge (0–100), Fusion Evidence breakdown (ML vs Physics vs Cross-Source), glowing Physics Rule Violations, `recharts` telemetry & risk timeline, and Top-5 SHAP Feature Attribution bars. |
 | **2. Threat & Alert Log** | Searchable, filterable SOC triage table of persisted `/api/v1/alerts` with severity/family/provenance filters, one-click SHAP inspection, and CSV export. |
 | **3. Robustness Lab (E1–E9)** | Recharts visualizations covering E1–E9 & RQ1–RQ5 from `data/artifacts/experiment_metrics.json`; run `python -m scripts.run_experiments` first if the view prompts to generate metrics. |
@@ -611,7 +611,7 @@ packages both services:
 
 - **Offline at run time.** Everything both containers need is installed at build
   time, so a started stack downloads nothing. The only outward request the
-  console makes is for CartoDB Dark Matter basemap tiles; without network access
+  console makes is for Esri World Dark Gray Canvas basemap tiles; without network access
   the map falls back to its dark radar grid & range rings and everything else works.
 - **`./data` is a bind mount** at `/app/data`: what the host pipeline wrote is
   what the container serves, and files dropped into `data/raw/` appear inside.
