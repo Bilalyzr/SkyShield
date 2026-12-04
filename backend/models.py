@@ -22,8 +22,12 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-#: Risk-score bands of the operator severity scale.
-SEVERITY_BANDS: tuple[tuple[float, str], ...] = ((75.0, "critical"), (50.0, "high"), (25.0, "medium"), (0.0, "low"))
+#: Risk-score bands of the operator severity scale (aligned with frontend <35 / 35-69 / >=70).
+SEVERITY_BANDS: tuple[tuple[float, str], ...] = (
+    (70.0, "critical"),  # >=70 -> crimson in RadarView
+    (35.0, "elevated"),  # 35-69 -> amber in RadarView
+    (0.0, "normal"),     # <35 -> emerald in RadarView
+)
 
 
 def severity_for_risk(risk_score: float) -> str:
@@ -31,7 +35,7 @@ def severity_for_risk(risk_score: float) -> str:
     for threshold, name in SEVERITY_BANDS:
         if risk_score >= threshold:
             return name
-    return "low"
+    return "normal"
 
 
 class ReplaySession(Base):

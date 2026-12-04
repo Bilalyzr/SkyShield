@@ -28,6 +28,7 @@ imported file with its SHA-256.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import platform
 import tempfile
@@ -44,7 +45,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import psutil
+from scipy import stats as scipy_stats
 from sklearn import __version__ as SKLEARN_VERSION
+
+try:
+    import mlflow
+    import mlflow.sklearn  # noqa: F401
+except ImportError:  # pragma: no cover - optional when running without MLOps extras
+    mlflow = None
 from torch import __version__ as TORCH_VERSION
 from xgboost import __version__ as XGBOOST_VERSION
 
@@ -279,6 +287,7 @@ def run_e1_e2_e9(context: SeedContext) -> dict:
 
     rf = baselines.train_baseline(baselines.RANDOM_FOREST, baselines.BINARY_TASK, train_features, train_binary, seed=context.seed)
     xgb = baselines.train_baseline(baselines.XGBOOST, baselines.BINARY_TASK, train_features, train_binary, seed=context.seed)
+    lgbm = baselines.train_baseline(baselines.LIGHTGBM, baselines.BINARY_TASK, train_features, train_binary, seed=context.seed)
 
     ae, _ = sequence_model.train_autoencoder(
         context.sequences["train"][train_binary == 0], epochs=settings.ae_epochs, seed=context.seed
@@ -295,6 +304,7 @@ def run_e1_e2_e9(context: SeedContext) -> dict:
     scores = {
         "random_forest": rf.probabilities(context.scaled["test"])[:, 1],
         "xgboost": xgb.probabilities(context.scaled["test"])[:, 1],
+        "lightgbm": lgbm.probabilities(context.scaled["test"])[:, 1],
         "lstm_classifier": 1.0 - sequence_model.classifier_probabilities(clf, context.sequences["test"])[:, 0],
         "lstm_autoencoder": sequence_model.autoencoder_errors(ae, context.sequences["test"]),
     }
@@ -305,13 +315,22 @@ def run_e1_e2_e9(context: SeedContext) -> dict:
 
     rf_multi = baselines.train_baseline(baselines.RANDOM_FOREST, baselines.MULTICLASS_TASK, context.scaled["train"], train_multi, seed=context.seed)
     xgb_multi = baselines.train_baseline(baselines.XGBOOST, baselines.MULTICLASS_TASK, context.scaled["train"], train_multi, seed=context.seed)
+    lgbm_multi = baselines.train_baseline(baselines.LIGHTGBM, baselines.MULTICLASS_TASK, context.scaled["train"], train_multi, seed=context.seed)
     e2 = {}
-    for name, model in (("random_forest", rf_multi), ("xgboost", xgb_multi)):
-        probability = model.probabilities(context.scaled["test"])
-        predicted = model.classes[np.argmax(probability, axis=1)]
-        e2[name] = baselines.multiclass_metrics(test_multi, predicted, probability, model.classes)
+    full_classes = np.asarray(CLASS_ORDER, dtype="int64")
+    for name, model in (("random_forest", rf_multi), ("xgboost", xgb_multi), ("lightgbm", lgbm_multi)):
+        raw_prob = model.probabilities(context.scaled["test"])
+        predicted = model.classes[np.argmax(raw_prob, axis=1)]
+        full_prob = np.zeros((len(raw_prob), len(full_classes)), dtype="float64")
+        for col, cls_label in enumerate(model.classes):
+            full_prob[:, int(cls_label)] = raw_prob[:, col]
+        e2[name] = baselines.multiclass_metrics(test_multi, predicted, full_prob, full_classes)
     probability = sequence_model.classifier_probabilities(clf, context.sequences["test"])
-    e2["lstm_classifier"] = baselines.multiclass_metrics(test_multi, np.argmax(probability, axis=1), probability, np.arange(probability.shape[1]))
+    if probability.shape[1] < len(full_classes):
+        padded = np.zeros((len(probability), len(full_classes)), dtype="float64")
+        padded[:, : probability.shape[1]] = probability
+        probability = padded
+    e2["lstm_classifier"] = baselines.multiclass_metrics(test_multi, np.argmax(probability, axis=1), probability, full_classes)
 
     attacked_test = np.flatnonzero(test_binary == 1)
     if len(attacked_test) == 0:
@@ -683,6 +702,51 @@ def run_gnss(context: SeedContext) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def significance_test(
+    a_scores: list[float],
+    b_scores: list[float],
+    label_a: str = "baseline",
+    label_b: str = "improved",
+) -> dict:
+    """Paired Wilcoxon signed-rank test between two per-seed score lists.
+
+    Returns: p_value, significant (p < 0.05), n_seeds, caveat.
+    With only 5 seeds the test has low power — always report the caveat.
+    """
+    pairs = [(a, b) for a, b in zip(a_scores, b_scores) if np.isfinite(a) and np.isfinite(b)]
+    n = len(pairs)
+    if n < 2:
+        return {
+            "label_a": label_a,
+            "label_b": label_b,
+            "p_value": None,
+            "significant": None,
+            "n_seeds": n,
+            "caveat": "too few seeds",
+        }
+    clean_a = [a for a, _ in pairs]
+    clean_b = [b for _, b in pairs]
+    diff = [b - a for a, b in pairs]
+    if all(d == 0 for d in diff):
+        return {
+            "label_a": label_a,
+            "label_b": label_b,
+            "p_value": 1.0,
+            "significant": False,
+            "n_seeds": n,
+            "caveat": "no difference between conditions",
+        }
+    _, p = scipy_stats.wilcoxon(clean_a, clean_b, alternative="two-sided")
+    return {
+        "label_a": label_a,
+        "label_b": label_b,
+        "p_value": round(float(p), 4),
+        "significant": bool(p < 0.05),
+        "n_seeds": n,
+        "caveat": f"n={n} seeds; low statistical power — treat as indicative only",
+    }
+
+
 def _combine(leaves: list) -> object:
     """Merge per-seed values: numbers get mean/std, dicts recurse, the rest pass through."""
     numeric = [value for value in leaves if not isinstance(value, bool) and isinstance(value, (int, float, np.floating, np.integer))]
@@ -764,7 +828,12 @@ def make_plots(experiments: dict, directory: Path) -> list[Path]:
 
     # E2: confusion matrix of the XGBoost family classifier.
     e2 = experiments["E2"]["xgboost"]["confusion_matrix"]
-    matrix = np.asarray(e2["mean"] if isinstance(e2, dict) else e2, dtype="float64")
+    if isinstance(e2, dict) and "mean" in e2:
+        matrix = np.asarray(e2["mean"], dtype="float64")
+    elif isinstance(e2, list) and e2 and isinstance(e2[0], list) and isinstance(e2[0][0], list):
+        matrix = np.mean([np.asarray(m, dtype="float64") for m in e2 if np.asarray(m).shape == (len(CLASS_ORDER), len(CLASS_ORDER))], axis=0)
+    else:
+        matrix = np.asarray(e2, dtype="float64")
     support = matrix.sum(axis=1, keepdims=True)
     normalised = np.divide(matrix, np.where(support == 0, 1, support))
     fig, axis = plt.subplots(figsize=(4.2, 3.6))
@@ -916,23 +985,50 @@ def run(settings: RunSettings | None = None) -> dict:
     e6_warnings = check_usable(real, settings) if kind == "real" else []
     print(_data_summary(kind, real, e6_warnings), flush=True)
 
+    if mlflow is not None:
+        tracking_db = (output_dir / "mlruns.db").resolve()
+        artifact_root = (output_dir / "mlruns").resolve()
+        artifact_root.mkdir(parents=True, exist_ok=True)
+        mlflow.set_tracking_uri(f"sqlite:///{tracking_db.as_posix()}")
+        experiment_name = "SkyShield-E1-E9"
+        if mlflow.get_experiment_by_name(experiment_name) is None:
+            mlflow.create_experiment(experiment_name, artifact_location=artifact_root.as_uri())
+        mlflow.set_experiment(experiment_name)
+
     per_seed: dict[str, dict] = {}
     fusion_last, components_last, models_last, context_last = None, None, None, None
     for position, seed in enumerate(settings.seeds, start=1):
         print(f"[seed {seed}] building dataset ({position}/{len(settings.seeds)}) ...", flush=True)
-        context = build_context(seed, settings, real)
-        context_last = context
+        run_ctx = mlflow.start_run(run_name=f"seed_{seed}") if mlflow is not None else contextlib.nullcontext()
+        with run_ctx:
+            if mlflow is not None:
+                mlflow.log_param("seed", seed)
+                mlflow.log_param("dataset", kind)
+            context = build_context(seed, settings, real)
+            context_last = context
 
-        core = run_e1_e2_e9(context)
-        models = core.pop("_models")
-        e3 = run_e3(context, models)
-        e4_bundle = run_e4(context, models)
-        fusion, components = e4_bundle.pop("_fusion"), e4_bundle.pop("_components")
-        e5 = run_e5(context, models)
-        e6 = run_e6(context)
-        e7 = run_e7(context, models)
-        e8 = run_e8(context, models, fusion)
-        gnss = run_gnss(context)
+            core = run_e1_e2_e9(context)
+            models = core.pop("_models")
+            e3 = run_e3(context, models)
+            e4_bundle = run_e4(context, models)
+            fusion, components = e4_bundle.pop("_fusion"), e4_bundle.pop("_components")
+            e5 = run_e5(context, models)
+            e6 = run_e6(context)
+            e7 = run_e7(context, models)
+            e8 = run_e8(context, models, fusion)
+            gnss = run_gnss(context)
+
+            if mlflow is not None:
+                for metric_name, val in (
+                    ("e1_xgb_roc_auc", core["E1"]["xgboost"].get("roc_auc")),
+                    ("e5_robust_acc", e5.get("hardened", {}).get("robust_accuracy") if isinstance(e5.get("hardened"), dict) else None),
+                    ("e8_latency_ms", e8.get("per_update_latency_ms")),
+                ):
+                    if val is not None and np.isfinite(float(val)):
+                        mlflow.log_metric(metric_name, float(val))
+                serving_dir = config.DATA.models / "serving"
+                if serving_dir.exists():
+                    mlflow.log_artifacts(str(serving_dir), artifact_path="serving_models")
 
         per_seed[str(seed)] = {
             "E1": core["E1"], "E2": core["E2"], "E3": e3, "E4": e4_bundle["E4"],
@@ -967,6 +1063,22 @@ def run(settings: RunSettings | None = None) -> dict:
         experiment_id: _combine([per_seed[str(seed)][experiment_id] for seed in settings.seeds])
         for experiment_id in ("E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9")
     }
+    e5_std_node = experiments["E5"].get("standard", {}).get("robust_accuracy", {})
+    e5_hrd_node = experiments["E5"].get("hardened", {}).get("robust_accuracy", {})
+    experiments["E5"]["significance"] = significance_test(
+        a_scores=e5_std_node.get("per_seed", []) if isinstance(e5_std_node, dict) else [],
+        b_scores=e5_hrd_node.get("per_seed", []) if isinstance(e5_hrd_node, dict) else [],
+        label_a="standard_training",
+        label_b="pgd_adversarial_training",
+    )
+    e4_ml_node = experiments["E4"].get("ml_only", {}).get("false_alarm_rate", {})
+    e4_phys_node = experiments["E4"].get("fusion_with_physics", {}).get("false_alarm_rate", {})
+    experiments["E4"]["significance"] = significance_test(
+        a_scores=e4_ml_node.get("per_seed", []) if isinstance(e4_ml_node, dict) else [],
+        b_scores=e4_phys_node.get("per_seed", []) if isinstance(e4_phys_node, dict) else [],
+        label_a="ml_only",
+        label_b="fusion_with_physics",
+    )
     assert_coverage(experiments)
 
     first = per_seed[str(settings.seeds[0])]["dataset"]

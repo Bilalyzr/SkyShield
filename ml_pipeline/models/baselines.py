@@ -38,15 +38,18 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 from sklearn.preprocessing import LabelEncoder, label_binarize
+from lightgbm import LGBMClassifier
 from xgboost import XGBClassifier
 
 from ml_pipeline import config
+from ml_pipeline.models import BaseDetector, DETECTOR_REGISTRY
 
 BINARY_TASK = "binary"
 MULTICLASS_TASK = "multiclass"
 
 RANDOM_FOREST = "random_forest"
 XGBOOST = "xgboost"
+LIGHTGBM = "lightgbm"
 
 #: Shared defaults; ``train_baseline`` accepts overrides for every key.
 DEFAULT_HYPERPARAMETERS: dict[str, dict] = {
@@ -65,6 +68,17 @@ DEFAULT_HYPERPARAMETERS: dict[str, dict] = {
         "colsample_bytree": 0.9,
         "tree_method": "hist",
         "n_jobs": -1,
+    },
+    LIGHTGBM: {
+        "n_estimators": 300,
+        "max_depth": -1,  # unlimited - leaf-wise growth
+        "learning_rate": 0.05,
+        "num_leaves": 63,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "class_weight": "balanced",
+        "n_jobs": -1,
+        "verbose": -1,  # suppress LightGBM stdout
     },
 }
 
@@ -209,6 +223,36 @@ class BaselineModel:
             return detection_metrics(encoded, probability[:, 1])
         return multiclass_metrics(encoded, predicted, probability, self.classes)
 
+    def predict_proba(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
+        """Return anomaly probability [0,1] for each window row (BaseDetector interface)."""
+        probs = self.probabilities(X)
+        if self.task == BINARY_TASK:
+            return np.asarray(probs[:, 1], dtype="float64")
+        return np.asarray(1.0 - probs[:, 0], dtype="float64")
+
+    def train(self, X_train: pd.DataFrame | np.ndarray, y_train: np.ndarray) -> None:
+        """Fit or refit this baseline detector on training windows."""
+        fitted = train_baseline(
+            self.name,
+            self.task,
+            X_train,
+            y_train,
+            seed=self.seed,
+            **self.hyperparameters,
+        )
+        object.__setattr__(self, "estimator", fitted.estimator)
+        object.__setattr__(self, "encoder", fitted.encoder)
+        object.__setattr__(self, "feature_names", fitted.feature_names)
+
+    def save(self, path: Path | str) -> None:
+        """Persist detector state via joblib."""
+        save_baseline(self, path)
+
+    @classmethod
+    def load(cls, path: Path | str) -> "BaselineModel":
+        """Load detector state from path."""
+        return load_baseline(path)
+
 
 def _make_estimator(name: str, task: str, seed: int, overrides: dict):
     if name not in DEFAULT_HYPERPARAMETERS:
@@ -218,6 +262,8 @@ def _make_estimator(name: str, task: str, seed: int, overrides: dict):
     hyperparameters = {**DEFAULT_HYPERPARAMETERS[name], **overrides, "random_state": seed}
     if name == RANDOM_FOREST:
         return RandomForestClassifier(**hyperparameters)
+    if name == LIGHTGBM:
+        return LGBMClassifier(**hyperparameters)
     hyperparameters["eval_metric"] = "logloss" if task == BINARY_TASK else "mlogloss"
     hyperparameters.setdefault("verbosity", 0)
     return XGBClassifier(**hyperparameters)
@@ -277,3 +323,10 @@ def load_baseline(path: Path | str) -> BaselineModel:
     if not isinstance(model, BaselineModel):
         raise TypeError(f"{path} does not hold a {BaselineModel.__name__}")
     return model
+
+
+DETECTOR_REGISTRY.update({
+    RANDOM_FOREST: BaselineModel,
+    XGBOOST: BaselineModel,
+    LIGHTGBM: BaselineModel,
+})

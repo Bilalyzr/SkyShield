@@ -35,7 +35,7 @@ from ml_pipeline import (
     physics,
     splits,
 )
-from ml_pipeline.models import baselines, sequence_model
+from ml_pipeline.models import BaseDetector, DETECTOR_REGISTRY, baselines, sequence_model
 from scripts import generate_sample_data as generator
 
 XGB_FILE = "xgb_binary.joblib"
@@ -117,16 +117,24 @@ class InferenceService:
             )
         meta = json.loads(manifest_path.read_text(encoding="utf-8"))
         classifier, classifier_meta = sequence_model.load_checkpoint(directory / CLASSIFIER_FILE)
+        detector_key = str(meta.get("served_detector", baselines.XGBOOST))
+        detector_cls = DETECTOR_REGISTRY.get(detector_key)
+        if detector_cls is None:
+            raise ValueError(f"unknown served_detector {detector_key!r}; registered: {sorted(DETECTOR_REGISTRY)}")
+        detector_path = directory / str(meta.get("served_detector_file", XGB_FILE))
+        detector = detector_cls.load(detector_path)
+        if not isinstance(detector, BaseDetector):
+            raise TypeError(f"loaded detector {detector_key!r} does not satisfy BaseDetector")
         service = cls(
             scaler=features.FeatureScaler.load(directory / SCALER_FILE),
-            xgb=baselines.load_baseline(directory / XGB_FILE),
+            xgb=detector,
             classifier=classifier,
             fusion=fusion_module.FusionModel.load(directory / FUSION_FILE),
             explainer=None,
             meta={**meta, "classifier": classifier_meta},
             models_dir=directory,
         )
-        service._explainer = shap.TreeExplainer(service.xgb.estimator)
+        service._explainer = shap.TreeExplainer(service.xgb.estimator) if hasattr(service.xgb, "estimator") else None
         return service
 
     @classmethod
@@ -241,6 +249,8 @@ class InferenceService:
         metrics = baselines.detection_metrics(binary["test"], xgb.probabilities(scaled["test"])[:, 1])
         manifest = {
             "banner": config.SAFETY_BANNER,
+            "served_detector": baselines.XGBOOST,
+            "served_detector_file": XGB_FILE,
             "bootstrap": {
                 "seed": seed, "flights_per_cell": flights_per_cell, "days": days,
                 "attacks_per_family": attacks_per_family, "clf_epochs": clf_epochs,
@@ -275,7 +285,7 @@ class InferenceService:
         sequence = dataset.sequences[-1:]
 
         physics_row = physics.assess_windows(row).iloc[0]
-        ml_score = float(self.xgb.probabilities(self.scaler.transform_tabular(row))[0, 1])
+        ml_score = float(self.xgb.predict_proba(self.scaler.transform_tabular(row))[0])
         components = fusion_module.make_components(
             [ml_score], [float(physics_row["physics_risk"])], [0.0],  # no GNSS stream in replay
         )
@@ -316,6 +326,8 @@ class InferenceService:
 
     def explain_window(self, row: pd.DataFrame) -> list[dict]:
         """Top SHAP drivers of one already-built window row."""
+        if self._explainer is None or not hasattr(self.xgb, "feature_names"):
+            return []
         matrix = row[list(self.xgb.feature_names)].to_numpy(dtype="float64")
         values = np.asarray(self._explainer.shap_values(matrix))
         if values.ndim == 3:  # binary forests return (rows, features, classes)
@@ -333,7 +345,7 @@ class InferenceService:
             return pd.DataFrame()
         tabular = dataset.tabular.iloc[::every]
         physics_rows = physics.assess_windows(tabular)
-        ml_scores = self.xgb.probabilities(self.scaler.transform_tabular(tabular))[:, 1]
+        ml_scores = self.xgb.predict_proba(self.scaler.transform_tabular(tabular))
         components = fusion_module.make_components(
             ml_scores, physics_rows["physics_risk"].to_numpy(), np.zeros(len(tabular))
         )

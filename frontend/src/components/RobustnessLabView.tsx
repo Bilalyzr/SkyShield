@@ -79,6 +79,7 @@ export const RobustnessLabView: React.FC = () => {
     const detectors = [
       ["random_forest", "Random Forest"],
       ["xgboost", "XGBoost"],
+      ["lightgbm", "LightGBM"],
       ["lstm_classifier", "LSTM Classifier"],
       ["lstm_autoencoder", "LSTM Autoencoder"],
     ] as const;
@@ -152,6 +153,7 @@ export const RobustnessLabView: React.FC = () => {
       family: name,
       random_forest: extractWeightedRecall("random_forest", id),
       xgboost: extractWeightedRecall("xgboost", id),
+      lightgbm: extractWeightedRecall("lightgbm", id),
       lstm: extractWeightedRecall("lstm_classifier", id),
     }));
   }, [exp]);
@@ -277,12 +279,12 @@ export const RobustnessLabView: React.FC = () => {
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#060A13] p-6">
+    <div className="flex-1 overflow-y-auto bg-[#040810] p-6">
       <div className="mx-auto max-w-7xl space-y-6">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="flex items-center gap-2 text-lg font-semibold text-slate-100">
+            <h1 className="flex items-center gap-2 font-display text-lg font-bold tracking-wider uppercase text-slate-100">
               <FlaskConical className="h-5 w-5 text-cyan-400" />
               Adversarial Robustness Lab (Experiments E1–E9)
             </h1>
@@ -407,6 +409,7 @@ export const RobustnessLabView: React.FC = () => {
                       <Legend wrapperStyle={{ fontSize: "11px" }} />
                       <Bar dataKey="random_forest" name="Random Forest %" fill="#10B981" radius={[3, 3, 0, 0]} />
                       <Bar dataKey="xgboost" name="XGBoost %" fill="#06B6D4" radius={[3, 3, 0, 0]} />
+                      <Bar dataKey="lightgbm" name="LightGBM %" fill="#F59E0B" radius={[3, 3, 0, 0]} />
                       <Bar dataKey="lstm" name="LSTM Classifier %" fill="#EF4444" radius={[3, 3, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
@@ -462,6 +465,14 @@ export const RobustnessLabView: React.FC = () => {
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
+                {(exp.E4 as Record<string, unknown> | undefined)?.significance != null && (
+                  <div className="mt-2 rounded bg-slate-900/70 px-2.5 py-1.5 font-mono text-[10px] text-slate-300">
+                    {(() => {
+                      const sig = (exp.E4 as Record<string, Record<string, unknown>>).significance;
+                      return `Wilcoxon p=${sig.p_value ?? "n/a"} (significant=${String(sig.significant)}) · ${sig.caveat ?? ""}`;
+                    })()}
+                  </div>
+                )}
               </div>
 
               {/* E5 / RQ3 */}
@@ -482,6 +493,14 @@ export const RobustnessLabView: React.FC = () => {
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
+                {(exp.E5 as Record<string, unknown> | undefined)?.significance != null && (
+                  <div className="mt-2 rounded bg-slate-900/70 px-2.5 py-1.5 font-mono text-[10px] text-slate-300">
+                    {(() => {
+                      const sig = (exp.E5 as Record<string, Record<string, unknown>>).significance;
+                      return `Wilcoxon p=${sig.p_value ?? "n/a"} (significant=${String(sig.significant)}) · ${sig.caveat ?? ""}`;
+                    })()}
+                  </div>
+                )}
               </div>
 
               {/* E6 / RQ4 */}

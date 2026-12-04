@@ -5,7 +5,7 @@ export type DataSource =
   | "adversarial_perturbed"
   | string;
 
-export type Severity = "low" | "medium" | "high" | "critical" | string;
+export type Severity = "normal" | "elevated" | "critical" | "low" | "medium" | "high" | string;
 
 export type AttackFamily = "ghost" | "drift" | "replay" | "icao_spoofing" | "pgd";
 
@@ -100,6 +100,11 @@ export interface AlertExplainResponse {
   physics_violations: string[];
   shap_drivers: ShapDriver[];
   top_driver: string | null;
+  cross_source_residual?: {
+    score: number;
+    interpretation: string;
+    unit: string;
+  };
 }
 
 export interface InspectorResponse {

@@ -299,6 +299,15 @@ def create_app(
             "physics_violations": payload["physics_violations"],
             "shap_drivers": payload["shap_drivers"],
             "top_driver": payload["shap_drivers"][0]["description"] if payload["shap_drivers"] else None,
+            "cross_source_residual": {
+                "score": float(payload.get("cross_source") or 0.0),
+                "interpretation": (
+                    "high ADS-B/GNSS position divergence"
+                    if (payload.get("cross_source") or 0.0) > 0.5
+                    else "ADS-B and GNSS positions consistent"
+                ),
+                "unit": "normalised 0-1 (1 = 1000 m divergence)",
+            },
         }
 
     # -- attack simulation --------------------------------------------------------
@@ -442,7 +451,7 @@ def create_app(
             "session_id": latest.session_id,
             "risk_score": float(latest.risk_score or 0.0),
             "confidence": float(latest.confidence or 0.0),
-            "severity": latest.severity or "low",
+            "severity": latest.severity or "normal",
             "attack_type": latest.attack_type or "",
             "data_source": latest.data_source,
             "family_confidence": latest.family_confidence,

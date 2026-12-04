@@ -1,0 +1,29 @@
+name: SkyShield CI
+
+on:
+  push:
+    branches: [ main, dev ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Layer 1 — Anti-leakage splits
+        run: python -m pytest tests/test_01_data_and_splits.py -q --tb=short
+
+      - name: Layer 2 — Features and physics
+        run: python -m pytest tests/test_02_features_and_physics.py -q --tb=short
+
+      - name: Full suite (main only)
+        if: github.ref == 'refs/heads/main'
+        run: python -m pytest tests/ -q --tb=short
+        timeout-minutes: 15

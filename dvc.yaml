@@ -1,0 +1,30 @@
+stages:
+  bootstrap:
+    cmd: python -c "from scripts import run_all; [run_all.run_step(s, run_all._python(*c)) for s, c in run_all.BOOTSTRAP_STEPS[:-1]]"
+    deps:
+      - scripts/generate_sample_data.py
+      - ml_pipeline/ingestion.py
+      - ml_pipeline/splits.py
+      - ml_pipeline/features.py
+    outs:
+      - data/raw/sample
+      - data/processed/splits
+      - data/processed/features/flight
+
+  train_serving:
+    cmd: python -c "from backend.inference_service import InferenceService; InferenceService.bootstrap('data/models/serving')"
+    deps:
+      - data/processed/splits
+      - ml_pipeline/models/baselines.py
+      - ml_pipeline/models/sequence_model.py
+      - backend/inference_service.py
+    outs:
+      - data/models/serving
+
+  experiments:
+    cmd: python scripts/run_all.py experiments
+    deps:
+      - data/processed/splits
+      - data/models/serving
+    outs:
+      - data/artifacts/experiment_metrics.json

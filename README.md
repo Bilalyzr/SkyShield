@@ -948,6 +948,8 @@ anomaly 9.18, physics 0.63, cross-source 0.22.
 
 ## Data Card
 
+See also [docs/cards/data_card.md](docs/cards/data_card.md) (including the GNSS / TEXBAT / OAKBAT stand-in validation statement) and [docs/cards/model_card.md](docs/cards/model_card.md).
+
 SkyShield has two kinds of data: the generated bootstrap sample, which every
 reported number is built on, and the real-data import path, whose importer is
 tested on stand-in tables: OpenSky's and Mendeley's published layouts, and

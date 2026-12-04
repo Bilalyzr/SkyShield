@@ -27,8 +27,10 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from ml_pipeline import config
+from ml_pipeline.models import BaseDetector, DETECTOR_REGISTRY
 
 AUTOENCODER = "lstm_autoencoder"
+AUTOENCODER_TRANSFORMER = "transformer_autoencoder"
 CLASSIFIER = "sequence_classifier"
 CHECKPOINT_FORMAT = "skyshield-sequence-checkpoint"
 CHECKPOINT_VERSION = 1
@@ -102,6 +104,43 @@ class SequenceClassifier(nn.Module):
         return self.head(self.dropout(hidden[-1]))
 
 
+class TransformerAutoencoder(nn.Module):
+    """Transformer-encoder autoencoder: same interface as LSTMAutoencoder.
+
+    Encodes (batch, seq_len, channels) via TransformerEncoder layers,
+    compresses to latent, then reconstructs the original sequence.
+    """
+
+    def __init__(self, sequence_config: SequenceConfig):
+        super().__init__()
+        self.cfg = sequence_config
+        d_model = sequence_config.hidden_size  # must be divisible by nhead
+        nhead = 4 if d_model % 4 == 0 else 1
+
+        self.input_proj = nn.Linear(sequence_config.channels, d_model)
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=d_model * 2,
+            dropout=sequence_config.dropout,
+            batch_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=sequence_config.num_layers)
+        self.to_latent = nn.Linear(d_model, sequence_config.latent_size)
+        self.from_latent = nn.Linear(sequence_config.latent_size, d_model)
+        self.decoder_proj = nn.Linear(d_model, sequence_config.channels)
+        self.pos_emb = nn.Parameter(torch.zeros(1, sequence_config.seq_len, d_model))
+        nn.init.trunc_normal_(self.pos_emb, std=0.02)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.input_proj(x) + self.pos_emb[:, : x.size(1), :]  # (B, T, d_model)
+        encoded = self.encoder(h)  # (B, T, d_model)
+        pooled = encoded.mean(dim=1)  # (B, d_model)
+        latent = self.to_latent(pooled)  # (B, latent_size)
+        expanded = self.from_latent(latent).unsqueeze(1).expand(-1, x.size(1), -1)
+        return self.decoder_proj(expanded)  # (B, T, channels)
+
+
 @dataclass(frozen=True)
 class TrainingHistory:
     """Loss per epoch, ready for ``ui.echart`` timelines."""
@@ -136,17 +175,23 @@ def train_autoencoder(
     sequences: np.ndarray,
     *,
     sequence_config: SequenceConfig | None = None,
+    architecture: str = AUTOENCODER,
     epochs: int = 10,
     batch_size: int = 256,
     learning_rate: float = 1e-3,
     seed: int = config.DEFAULT_SEED,
     validation_sequences: np.ndarray | None = None,
     device: str = "cpu",
-) -> tuple[LSTMAutoencoder, TrainingHistory]:
-    """Fit the autoencoder on clean windows only; pass nothing but benign data."""
+) -> tuple[LSTMAutoencoder | TransformerAutoencoder, TrainingHistory]:
+    """Fit an LSTM or Transformer autoencoder on clean windows only."""
     config.set_global_seeds(seed)
     sequence_config = sequence_config if sequence_config is not None else SequenceConfig.from_sequences(sequences)
-    model = LSTMAutoencoder(sequence_config).to(device)
+    if architecture == AUTOENCODER:
+        model: LSTMAutoencoder | TransformerAutoencoder = LSTMAutoencoder(sequence_config).to(device)
+    elif architecture == AUTOENCODER_TRANSFORMER:
+        model = TransformerAutoencoder(sequence_config).to(device)
+    else:
+        raise ValueError(f"unknown autoencoder architecture {architecture!r}; choose from {(AUTOENCODER, AUTOENCODER_TRANSFORMER)}")
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     criterion = nn.MSELoss()
     loader = _loader(sequences, None, batch_size, shuffle=True)
@@ -171,10 +216,15 @@ def train_autoencoder(
             with torch.no_grad():
                 entry["val_loss"] = float(np.mean([float(criterion(model(batch), batch)) for (batch,) in validation_loader]))
         history.append(entry)
-    return model, TrainingHistory(AUTOENCODER, tuple(history))
+    return model, TrainingHistory(architecture, tuple(history))
 
 
-def autoencoder_errors(model: LSTMAutoencoder, sequences: np.ndarray, batch_size: int = 2048, device: str = "cpu") -> np.ndarray:
+def autoencoder_errors(
+    model: LSTMAutoencoder | TransformerAutoencoder,
+    sequences: np.ndarray,
+    batch_size: int = 2048,
+    device: str = "cpu",
+) -> np.ndarray:
     """Per-window mean reconstruction error."""
     model.eval()
     tensor = torch.from_numpy(np.ascontiguousarray(sequences, dtype="float32")).to(device)
@@ -265,9 +315,14 @@ def save_checkpoint(path: Path | str, model: nn.Module, meta: dict) -> None:
     The payload carries the model's :class:`SequenceConfig`, so loading rebuilds
     the architecture without any external configuration.
     """
-    if not isinstance(model, (LSTMAutoencoder, SequenceClassifier)):
+    if not isinstance(model, (LSTMAutoencoder, TransformerAutoencoder, SequenceClassifier)):
         raise TypeError("save_checkpoint expects a SkyShield sequence detector")
-    kind = AUTOENCODER if isinstance(model, LSTMAutoencoder) else CLASSIFIER
+    if isinstance(model, LSTMAutoencoder):
+        kind = AUTOENCODER
+    elif isinstance(model, TransformerAutoencoder):
+        kind = AUTOENCODER_TRANSFORMER
+    else:
+        kind = CLASSIFIER
     payload = {
         "format": CHECKPOINT_FORMAT,
         "version": CHECKPOINT_VERSION,
@@ -290,6 +345,8 @@ def load_checkpoint(path: Path | str) -> tuple[nn.Module, dict]:
     kind = payload["kind"]
     if kind == AUTOENCODER:
         model: nn.Module = LSTMAutoencoder(sequence_config)
+    elif kind == AUTOENCODER_TRANSFORMER:
+        model = TransformerAutoencoder(sequence_config)
     elif kind == CLASSIFIER:
         model = SequenceClassifier(sequence_config)
     else:
@@ -305,3 +362,84 @@ def clean_for_checkpoint(values) -> dict:
         key: (value.item() if isinstance(value, np.generic) else value)
         for key, value in values.items()
     }
+
+
+class SequenceDetector:
+    """BaseDetector adapter around LSTMAutoencoder, TransformerAutoencoder, and SequenceClassifier."""
+
+    def __init__(
+        self,
+        kind: str = AUTOENCODER,
+        *,
+        sequence_config: SequenceConfig | None = None,
+        epochs: int = 10,
+        seed: int = config.DEFAULT_SEED,
+    ):
+        self.kind = kind
+        self.sequence_config = sequence_config
+        self.epochs = epochs
+        self.seed = seed
+        self.model: nn.Module | None = None
+        self.threshold: float | None = None
+        self.meta: dict = {}
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        if self.model is None:
+            raise RuntimeError("SequenceDetector must be trained or loaded before calling predict_proba")
+        if isinstance(self.model, SequenceClassifier):
+            probs = classifier_probabilities(self.model, X)
+            return np.asarray(1.0 - probs[:, 0], dtype="float64")
+        errors = autoencoder_errors(self.model, X)  # type: ignore[arg-type]
+        scale = float(self.threshold) if self.threshold and self.threshold > 0 else float(np.max(errors) + 1e-6)
+        return np.clip(errors / (2.0 * scale), 0.0, 1.0).astype("float64")
+
+    def train(self, X_train: np.ndarray, y_train: np.ndarray) -> None:
+        if self.kind in (AUTOENCODER, AUTOENCODER_TRANSFORMER):
+            clean = X_train[np.asarray(y_train) == 0]
+            train_seq = clean if len(clean) > 0 else X_train
+            self.model, _ = train_autoencoder(
+                train_seq,
+                sequence_config=self.sequence_config,
+                architecture=self.kind,
+                epochs=self.epochs,
+                seed=self.seed,
+            )
+            self.threshold = calibrate_threshold(autoencoder_errors(self.model, train_seq))
+            self.meta = clean_for_checkpoint({"kind": self.kind, "threshold": self.threshold, "seed": self.seed})
+        elif self.kind == CLASSIFIER:
+            self.model, _ = train_classifier(
+                X_train,
+                y_train,
+                sequence_config=self.sequence_config,
+                epochs=self.epochs,
+                seed=self.seed,
+            )
+            self.meta = clean_for_checkpoint({"kind": self.kind, "seed": self.seed})
+        else:
+            raise ValueError(f"unknown sequence detector kind {self.kind!r}")
+
+    def save(self, path: Path | str) -> None:
+        if self.model is None:
+            raise RuntimeError("SequenceDetector has no trained model to save")
+        save_checkpoint(path, self.model, self.meta)
+
+    @classmethod
+    def load(cls, path: Path | str) -> "SequenceDetector":
+        model, meta = load_checkpoint(path)
+        kind = str(meta.get("kind") or (
+            AUTOENCODER_TRANSFORMER if isinstance(model, TransformerAutoencoder)
+            else AUTOENCODER if isinstance(model, LSTMAutoencoder)
+            else CLASSIFIER
+        ))
+        detector = cls(kind=kind, sequence_config=model.cfg)
+        detector.model = model
+        detector.threshold = float(meta["threshold"]) if "threshold" in meta and meta["threshold"] is not None else None
+        detector.meta = dict(meta)
+        return detector
+
+
+DETECTOR_REGISTRY.update({
+    AUTOENCODER: SequenceDetector,
+    AUTOENCODER_TRANSFORMER: SequenceDetector,
+    CLASSIFIER: SequenceDetector,
+})

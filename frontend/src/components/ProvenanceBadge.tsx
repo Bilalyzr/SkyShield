@@ -12,7 +12,7 @@ export const ProvenanceBadge: React.FC<Props> = ({ source, compact = false }) =>
   return (
     <span
       title={meta.label}
-      className={`inline-flex items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-wider uppercase ${meta.badgeClass}`}
+      className={`inline-flex items-center gap-1.5 rounded-sm border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold tracking-wider uppercase ${meta.badgeClass}`}
     >
       <span
         className="h-1.5 w-1.5 rounded-full"

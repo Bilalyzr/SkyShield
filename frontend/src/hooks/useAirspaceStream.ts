@@ -74,7 +74,7 @@ export function useAirspaceStream(sessionId: string | null): AirspaceStreamState
             vertical_rate: l.vertical_rate,
             risk_score: l.risk_score ?? 0,
             confidence: l.confidence ?? 0,
-            severity: l.severity ?? "low",
+            severity: l.severity ?? "normal",
             attack_type: l.attack_type ?? "",
             data_source: l.data_source,
             latency_ms: 0,

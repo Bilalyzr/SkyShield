@@ -102,6 +102,11 @@ def test_harness_exports_every_experiment(export):
     # the aggregated shape carries mean/std/per_seed for numeric leaves
     recall = results["experiments"]["E1"]["xgboost"]["detection_rate"]
     assert set(recall) == {"mean", "std", "per_seed"} and len(recall["per_seed"]) == 1
+    assert "lightgbm" in results["experiments"]["E1"]
+    assert "lightgbm" in results["experiments"]["E2"]
+    for exp_id in ("E4", "E5"):
+        sig = results["experiments"][exp_id]["significance"]
+        assert {"p_value", "significant", "n_seeds", "caveat"} <= set(sig)
 
 
 def test_every_experiment_holds_valid_numbers_for_every_required_metric(export):
@@ -163,7 +168,7 @@ def test_the_per_class_metrics_keep_one_schema_whatever_the_splits_hold(export):
     """
     e2 = export.exported["experiments"]["E2"]
     classes = {"0", *(str(label.value) for label in config.TrackLabel if label != config.TrackLabel.CLEAN)}
-    for detector in ("random_forest", "xgboost", "lstm_classifier"):
+    for detector in ("random_forest", "xgboost", "lightgbm", "lstm_classifier"):
         for metric in ("per_class_recall", "per_class_support"):
             node = e2[detector][metric]
             assert set(node) == classes, (detector, metric, sorted(node))

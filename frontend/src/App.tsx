@@ -131,7 +131,7 @@ export const App: React.FC = () => {
   }, []);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#060A13] text-slate-100">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#040810] text-slate-100">
       <TopCommandBar
         activeView={activeView}
         onSelectView={setActiveView}

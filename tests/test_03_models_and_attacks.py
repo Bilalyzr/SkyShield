@@ -15,7 +15,7 @@ import pytest
 import torch
 import joblib
 from sklearn.metrics import f1_score, roc_auc_score
-from ml_pipeline.models import baselines, sequence_model
+from ml_pipeline.models import BaseDetector, DETECTOR_REGISTRY, baselines, sequence_model
 from ml_pipeline import attack_simulator, config, features, geo, gnss_module, physics
 
 
@@ -260,7 +260,7 @@ def test_binary_baselines_reach_smoke_level_and_print_e1(phase2):
     targets = pd.concat([phase2.datasets["val"].tabular, phase2.datasets["test"].tabular], ignore_index=True)["label"]
     y = baselines.binary_targets(targets)
 
-    for name in (baselines.RANDOM_FOREST, baselines.XGBOOST):
+    for name in (baselines.RANDOM_FOREST, baselines.XGBOOST, baselines.LIGHTGBM):
         model = baselines.train_baseline(
             name, baselines.BINARY_TASK, phase2.scaled_tabular["train"],
             baselines.binary_targets(phase2.datasets["train"].tabular["label"]),
@@ -282,7 +282,7 @@ def test_multiclass_baselines_reach_smoke_level_and_print_e2(phase2):
     tabular, features_heldout, _ = heldout(phase2)
     y = tabular["label"].to_numpy()
 
-    for name in (baselines.RANDOM_FOREST, baselines.XGBOOST):
+    for name in (baselines.RANDOM_FOREST, baselines.XGBOOST, baselines.LIGHTGBM):
         model = baselines.train_baseline(
             name, baselines.MULTICLASS_TASK, phase2.scaled_tabular["train"],
             phase2.datasets["train"].tabular["label"].to_numpy(),
@@ -562,8 +562,10 @@ def test_a_detector_trained_on_one_battery_scores_another(sample):
 def test_every_detector_scores_within_its_valid_range(phase2, sequence_detectors):
     windows = len(phase2.datasets["test"].tabular)
     binary = baselines.binary_targets(phase2.datasets["train"].tabular["label"])
-    for kind in (baselines.RANDOM_FOREST, baselines.XGBOOST):
+    for kind in (baselines.RANDOM_FOREST, baselines.XGBOOST, baselines.LIGHTGBM):
         model = baselines.train_baseline(kind, baselines.BINARY_TASK, phase2.scaled_tabular["train"], binary, seed=SEED)
+        assert isinstance(model, BaseDetector)
+        assert model.predict_proba(phase2.scaled_tabular["test"]).shape == (windows,)
         probability = model.probabilities(phase2.scaled_tabular["test"])
         assert probability.shape == (windows, 2)
         assert np.isfinite(probability).all() and (probability >= 0.0).all() and (probability <= 1.0).all()
@@ -577,3 +579,41 @@ def test_every_detector_scores_within_its_valid_range(phase2, sequence_detectors
     errors = sequence_model.autoencoder_errors(sequence_detectors.autoencoder, phase2.scaled_sequences["test"])
     assert errors.shape == (windows,)
     assert np.isfinite(errors).all() and (errors >= 0.0).all()  # reconstruction errors: never negative
+
+
+def test_transformer_autoencoder_and_detector_registry(phase2, tmp_path):
+    train_labels = phase2.datasets["train"].tabular["label"].to_numpy()
+    clean_train = phase2.scaled_sequences["train"][train_labels == 0]
+    transformer_ae, history = sequence_model.train_autoencoder(
+        clean_train,
+        architecture=sequence_model.AUTOENCODER_TRANSFORMER,
+        epochs=2,
+        seed=SEED,
+    )
+    assert isinstance(transformer_ae, sequence_model.TransformerAutoencoder)
+    assert history.kind == sequence_model.AUTOENCODER_TRANSFORMER
+    errors = sequence_model.autoencoder_errors(transformer_ae, phase2.scaled_sequences["test"])
+    assert errors.shape == (len(phase2.scaled_sequences["test"]),)
+    assert np.isfinite(errors).all() and (errors >= 0.0).all()
+
+    ckpt = tmp_path / "transformer_ae.pt"
+    sequence_model.save_checkpoint(ckpt, transformer_ae, {"arch": sequence_model.AUTOENCODER_TRANSFORMER})
+    reloaded, meta = sequence_model.load_checkpoint(ckpt)
+    assert isinstance(reloaded, sequence_model.TransformerAutoencoder)
+    assert meta["arch"] == sequence_model.AUTOENCODER_TRANSFORMER
+    np.testing.assert_allclose(sequence_model.autoencoder_errors(reloaded, phase2.scaled_sequences["test"]), errors, rtol=1e-5)
+
+    assert {
+        baselines.RANDOM_FOREST,
+        baselines.XGBOOST,
+        baselines.LIGHTGBM,
+        sequence_model.AUTOENCODER,
+        sequence_model.AUTOENCODER_TRANSFORMER,
+        sequence_model.CLASSIFIER,
+    } <= set(DETECTOR_REGISTRY)
+    seq_detector = sequence_model.SequenceDetector(sequence_model.AUTOENCODER_TRANSFORMER, epochs=1, seed=SEED)
+    seq_detector.train(phase2.scaled_sequences["train"], train_labels)
+    assert isinstance(seq_detector, BaseDetector)
+    scores = seq_detector.predict_proba(phase2.scaled_sequences["test"])
+    assert scores.shape == (len(phase2.scaled_sequences["test"]),)
+    assert np.all((scores >= 0.0) & (scores <= 1.0))

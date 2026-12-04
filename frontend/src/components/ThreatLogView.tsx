@@ -101,12 +101,12 @@ export const ThreatLogView: React.FC<ThreatLogViewProps> = ({ onInspectAlert }) 
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#060A13] p-6">
+    <div className="flex-1 overflow-y-auto bg-[#040810] p-6">
       <div className="mx-auto max-w-7xl space-y-4">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="flex items-center gap-2 text-lg font-semibold text-slate-100">
+            <h1 className="flex items-center gap-2 font-display text-lg font-bold tracking-wider uppercase text-slate-100">
               <ShieldAlert className="h-5 w-5 text-red-400" />
               Threat &amp; Alert Triage Log
             </h1>
@@ -134,7 +134,7 @@ export const ThreatLogView: React.FC<ThreatLogViewProps> = ({ onInspectAlert }) 
         </div>
 
         {/* Filter Bar */}
-        <div className="grid grid-cols-1 gap-3 rounded-lg border border-slate-800/80 bg-slate-950/80 p-3.5 backdrop-blur-md sm:grid-cols-4">
+        <div className="sky-bezel grid grid-cols-1 gap-3 rounded-sm p-3.5 sm:grid-cols-4">
           <div className="relative">
             <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-500" />
             <input
@@ -152,10 +152,9 @@ export const ThreatLogView: React.FC<ThreatLogViewProps> = ({ onInspectAlert }) 
             className="rounded border border-slate-800 bg-slate-900/90 px-3 py-1.5 font-mono text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
           >
             <option value="">All Severities</option>
-            <option value="critical">Critical</option>
-            <option value="high">High</option>
-            <option value="medium">Medium</option>
-            <option value="low">Low</option>
+            <option value="critical">Critical (&ge;70)</option>
+            <option value="elevated">Elevated (35–69)</option>
+            <option value="normal">Normal (&lt;35)</option>
           </select>
 
           <select
@@ -191,7 +190,7 @@ export const ThreatLogView: React.FC<ThreatLogViewProps> = ({ onInspectAlert }) 
         )}
 
         {/* Table */}
-        <div className="overflow-hidden rounded-lg border border-slate-800/80 bg-slate-950/80 backdrop-blur-md">
+        <div className="sky-bezel overflow-hidden rounded-sm">
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left">
               <thead>

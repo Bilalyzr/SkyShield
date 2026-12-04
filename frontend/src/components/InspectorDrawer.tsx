@@ -57,6 +57,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 }) => {
   const [data, setData] = useState<InspectorResponse | null>(null);
   const [explainDrivers, setExplainDrivers] = useState<ShapDriver[] | null>(null);
+  const [crossResidual, setCrossResidual] = useState<{ score: number; interpretation: string; unit: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -64,6 +65,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     if (!icao24) {
       setData(null);
       setExplainDrivers(null);
+      setCrossResidual(null);
       return;
     }
 
@@ -84,11 +86,15 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             if (!cancelled && Array.isArray(exp.shap_drivers)) {
               setExplainDrivers(exp.shap_drivers);
             }
+            if (!cancelled && exp.cross_source_residual) {
+              setCrossResidual(exp.cross_source_residual);
+            }
           } catch {
             // Fall back to inspector's embedded shap_drivers
           }
         } else {
           setExplainDrivers(null);
+          setCrossResidual(null);
         }
       } catch (err) {
         if (!cancelled) {
@@ -150,7 +156,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   const currentConf = Number.isFinite(data?.confidence)
     ? (data?.confidence ?? 0)
     : (liveAircraft?.confidence ?? 0);
-  const currentSeverity = data?.severity ?? liveAircraft?.severity ?? "low";
+  const currentSeverity = data?.severity ?? liveAircraft?.severity ?? "normal";
   const currentSource = data?.data_source ?? liveAircraft?.data_source ?? "simulated_clean";
   const currentAttack = data?.attack_type || liveAircraft?.attack_type || "";
   const lat = latestPoint?.latitude ?? liveAircraft?.latitude;
@@ -172,10 +178,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
   const mlPct = clampPct(data?.fusion?.ml_anomaly);
   const physPct = clampPct(data?.fusion?.physics);
-  const crossPct = clampPct(data?.fusion?.cross_source);
+  const crossPct = clampPct(crossResidual?.score ?? data?.fusion?.cross_source);
 
   return (
-    <aside className="fixed right-0 top-12 bottom-0 z-50 flex w-full max-w-[460px] flex-col border-l border-slate-800/90 bg-slate-950/92 shadow-2xl backdrop-blur-xl">
+    <aside className="fixed right-0 top-12 bottom-0 z-50 flex w-full max-w-[460px] flex-col border-l border-cyan-500/20 bg-[#050A14]/95 shadow-2xl backdrop-blur-xl">
       {/* Header */}
       <div className="flex items-start justify-between border-b border-slate-800/80 px-5 py-3.5">
         <div>
@@ -354,6 +360,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     style={{ width: `${crossPct}%` }}
                   />
                 </div>
+                {crossResidual && (
+                  <div className="mt-1 font-mono text-[10px] text-slate-500">
+                    {crossResidual.interpretation}
+                  </div>
+                )}
               </div>
             </div>
           </div>

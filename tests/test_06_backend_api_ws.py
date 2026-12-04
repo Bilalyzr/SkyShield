@@ -206,7 +206,7 @@ def test_websocket_streams_updates_and_alerts(client):
     for update in updates:
         assert 0.0 <= update["risk_score"] <= 100.0
         assert 0.0 <= update["confidence"] <= 1.0
-        assert update["severity"] in {"low", "medium", "high", "critical"}
+        assert update["severity"] in {"normal", "elevated", "critical"}
         assert update["latency_ms"] < config.MAX_PER_UPDATE_LATENCY_S * 1000.0
         assert "banner" in update
     if "alert" in types:
@@ -299,6 +299,9 @@ def test_alerts_filtering_and_explanation(alerted_client):
     for driver in explanation["shap_drivers"]:
         assert driver["description"]
         assert driver["rank"] >= 1
+    assert "cross_source_residual" in explanation
+    assert set(explanation["cross_source_residual"]) == {"score", "interpretation", "unit"}
+    assert isinstance(explanation["cross_source_residual"]["score"], float)
 
     missing = client.get("/api/v1/alerts/999999/explain")
     assert missing.status_code == 404
